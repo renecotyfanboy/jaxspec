@@ -126,16 +126,31 @@ class EnergyGrid:
 
     @classmethod
     def from_edges(cls, edges, *, name: str | None = None) -> EnergyGrid:
-        """Contiguous bins between successive ``edges``."""
-        edges = np.asarray(edges, dtype=np.float64)
+        """Contiguous bins between successive ``edges``: real, finite, positive and
+        strictly increasing, also at the precision jax computes in (in single precision,
+        narrow bins can collapse)."""
+        edges = np.asarray(edges)
+        if edges.dtype.kind not in "iuf":
+            raise ValueError("energy_grid values must be real numbers.")
+        edges = edges.astype(np.float64)
         if edges.ndim != 1:
             raise ValueError(f"energy_grid must be 1-D, got shape {edges.shape}.")
         if edges.size < 2:
             raise ValueError(f"energy_grid must have at least 2 points, got {edges.size}.")
+        if not bool(np.isfinite(edges).all()):
+            raise ValueError("energy_grid values must be finite.")
         if not bool((edges[1:] > edges[:-1]).all()):
             raise ValueError("energy_grid must be strictly increasing.")
         if not bool((edges > 0).all()):
             raise ValueError("energy_grid values must be strictly positive.")
+        precision = jax.dtypes.canonicalize_dtype(np.float64)
+        with np.errstate(over="ignore"):
+            effective = edges.astype(precision)
+        if not (np.isfinite(effective).all() and (effective[1:] > effective[:-1]).all()):
+            raise ValueError(
+                f"energy_grid must stay finite and strictly increasing in {precision}: "
+                "widen its bins, or enable float64 (jax_enable_x64)."
+            )
         return cls(edges[:-1], edges[1:], name=name)
 
     def __len__(self):

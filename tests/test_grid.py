@@ -16,10 +16,27 @@ from jaxspec.graph.space import Channels, EnergyGrid, LogGrid, log_grid, redistr
         (np.array([1.0]), "at least 2 points"),
         (np.array([1.0, 3.0, 2.0]), "strictly increasing"),
         (np.array([-1.0, 1.0]), "strictly positive"),
+        (np.array([1.0, np.inf]), "finite"),
+        (np.array([1.0, np.nan, 2.0]), "finite"),
+        (np.array(["1", "2"]), "real numbers"),
+        (np.array([1.0 + 0j, 2.0]), "real numbers"),
     ],
 )
 def test_from_edges_rejects_bad_grids(edges, message):
     with pytest.raises(ValueError, match=message):
+        EnergyGrid.from_edges(edges)
+
+
+def test_integer_edges_are_floats():
+    grid = EnergyGrid.from_edges(np.arange(1, 5))
+
+    assert grid.e_low.dtype == np.float64 and list(grid.e_high) == [2.0, 3.0, 4.0]
+
+
+def test_bins_must_survive_the_precision_of_jax():
+    edges = [1.0, 1.0 + 1e-9, 2.0]  # distinct in double precision only
+    EnergyGrid.from_edges(edges)  # the tests run in double precision
+    with jax.enable_x64(False), pytest.raises(ValueError, match="float32"):
         EnergyGrid.from_edges(edges)
 
 
@@ -67,6 +84,27 @@ def test_a_reprojection_preserves_the_integral():
         np.asarray(moved),
         np.asarray(redistribute(flux, source.e_low, source.e_high, target.e_low, target.e_high)),
         rtol=1e-12,
+    )
+
+
+def test_a_reprojection_is_the_overlap_of_the_bins():
+    """Each target bin, in any order and partly outside the source, receives the share of
+    every source bin inside it: an independent overlap calculation."""
+    rng = np.random.default_rng(1)
+    source = EnergyGrid.from_edges(np.sort(rng.uniform(1.0, 10.0, 41)))
+    low = rng.uniform(0.5, 10.5, 30)
+    target = EnergyGrid(low, low + rng.uniform(0.0, 2.0, 30))
+    flux = rng.uniform(size=40)
+
+    overlap = np.clip(
+        np.minimum(target.e_high[:, None], source.e_high)
+        - np.maximum(target.e_low[:, None], source.e_low),
+        0.0,
+        None,
+    )
+    expected = overlap / (source.e_high - source.e_low) @ flux
+    np.testing.assert_allclose(
+        Reprojection(source, target).f(jnp.asarray(flux)), expected, rtol=1e-12
     )
 
 
