@@ -23,62 +23,101 @@ numpyro.set_host_device_count(16) # (2)!
 ## Define your model
 
 The first step consists in building a model using various components available in `jaxspec`.
+The prior of each free parameter is given when the component is created, and the model
+is given a name, which prefixes the names of its parameters.
 
 ```python
-from jaxspec.model.additive import Powerlaw, Blackbodyrad
-from jaxspec.model.multiplicative import Tbabs
+import numpyro.distributions as dist
+from jaxspec.model import Blackbodyrad, Powerlaw, Tbabs
 
-spectral_model = Tbabs()*(Powerlaw() + Blackbodyrad())
+spectral_model = (
+    Tbabs(nh=dist.Uniform(0, 1))
+    * (
+        Powerlaw(alpha=dist.Uniform(0, 5), norm=dist.LogUniform(1e-5, 1e-2))
+        + Blackbodyrad(kT=dist.Uniform(0, 5), norm=dist.LogUniform(1e-2, 1e2))
+    )
+).named("src")
 ```
 
 Which will produce the following model:
 
 ```mermaid
-graph LR
-    d2ec7634-2cde-4173-9be2-6a9d1cf9fa41("Tbabs (1)")
-    2dc512bd-fd4c-4e8d-ac5a-adfa5b90f3a6{"**x**"}
-    2e1ceb31-75f1-4514-adb2-b07de972a22a("Powerlaw (1)")
-    1d55d73e-7e10-4180-b96f-e5c1327ef037{"**+**"}
-    d2c16179-e1f5-4dc9-8dee-6757f279b9e2("Blackbodyrad (1)")
+flowchart LR
+    n0("Tbabs (1)")
+    n1{"×"}
+    n2("Powerlaw (1)")
+    n3{"+"}
+    n4("Blackbodyrad (1)")
+    n0 --> n1
+    n2 --> n3
+    n3 --> n1
+    n4 --> n3
     out("Output")
-    d2ec7634-2cde-4173-9be2-6a9d1cf9fa41 --> 2dc512bd-fd4c-4e8d-ac5a-adfa5b90f3a6
-    2dc512bd-fd4c-4e8d-ac5a-adfa5b90f3a6 --> out
-    2e1ceb31-75f1-4514-adb2-b07de972a22a --> 1d55d73e-7e10-4180-b96f-e5c1327ef037
-    1d55d73e-7e10-4180-b96f-e5c1327ef037 --> 2dc512bd-fd4c-4e8d-ac5a-adfa5b90f3a6
-    d2c16179-e1f5-4dc9-8dee-6757f279b9e2 --> 1d55d73e-7e10-4180-b96f-e5c1327ef037
+    n1 --> out
 ```
 
 ## Load your data
 
-The second step consists in defining the data to be fitted.
+The second step consists in loading the data to be fitted. The observation comes with
+its instrument response, `obs.response`: the effective area (ARF) and the
+redistribution matrix (RMF) named in the header of the spectrum.
 
 ```python
-from jaxspec.data import ObsConfiguration
-obs = ObsConfiguration.from_pha_file('your.pha', low_energy=0.3, high_energy=12) # (1)!
+from jaxspec.forward import Observation
+
+obs = Observation.from_file("your.pha", band=(0.3, 12), name="PN") # (1)!
 ```
 
-1.  In this example, we load the data using `#!python obs = load_example_obsconf("NGC7793_ULX4_PN")`
-    which can be imported from `#!python jaxspec.data.util`
+1.  In this example, we load the data using
+    `#!python obs = load_example_observations("NGC7793_ULX4_PN")["PN"]`, which can be
+    imported from `#!python jaxspec.forward`. To use other response files, pass
+    `#!python response=load_response("your.rmf", "your.arf")`, with `load_response`
+    from `#!python jaxspec.forward` too.
 
 ## Perform the inference
 
+The forward model folds the spectral model through the response of the observation:
+the spectrum is integrated over the energy bins of the response, multiplied by the
+effective area, spread over the channels of the detector by the redistribution matrix,
+and multiplied by the exposure. This gives the counts expected in each channel, which
+are compared to the observed ones.
+
 ```python
-import numpyro.distributions as dist
 from jaxspec.fit import MCMCFitter
+from jaxspec.forward import Model
 
-prior = {
-    "spectrum.powerlaw_1.alpha": dist.Uniform(0, 5),
-    "spectrum.powerlaw_1.norm": dist.LogUniform(1e-5, 1e-2),
-    "spectrum.blackbodyrad_1.kT": dist.Uniform(0, 5),
-    "spectrum.blackbodyrad_1.norm": dist.LogUniform(1e-2, 1e2),
-    "spectrum.tbabs_1.nh": dist.Uniform(0, 1)
-}
+model = Model()
+model.add(obs, spectral_model) # (1)!
 
-forward = MCMCFitter(spectral_model , prior , obs)
-result = forward.fit(num_chains=16, num_warmup=1000, num_samples=5000) # (1)!
+result = MCMCFitter(model).fit(num_chains=16, num_warmup=1000, num_samples=5000) # (2)!
 ```
 
-1.  1000 warmup steps and 1000 samples are a good starting point for most of the cases. We put 5000 to have smoother plots here.
+1.  The same as `#!python model.add_path(spectral_model, obs.response, obs.exposure, obs)`.
+2.  1000 warmup steps and 1000 samples are a good starting point for most of the cases. We put 5000 to have smoother plots here.
+
+The model is a graph, which JupyterLab draws when `model` is displayed
+(`model.to_mermaid()` gives its mermaid code):
+
+```mermaid
+flowchart LR
+    subgraph n0 ["src"]
+        n0_0("Tbabs (1)")
+        n0_1{"×"}
+        n0_2("Powerlaw (1)")
+        n0_3{"+"}
+        n0_4("Blackbodyrad (1)")
+        n0_0 --> n0_1
+        n0_2 --> n0_3
+        n0_3 --> n0_1
+        n0_4 --> n0_3
+    end
+    n1[["PN_response"]]
+    n2[/"PN_exposure"/]
+    n3[("PN")]
+    n0_1 --> n1
+    n1 --> n2
+    n2 --> n3
+```
 
 ## Gather results
 
@@ -91,10 +130,28 @@ result.plot_corner()
 
 ![Corner plot](statics/fitting_example_corner.png)
 
-You can also plot the posterior predictive spectra on this observation.
+You can also plot the posterior predictive spectra on this observation, with the
+additive components of the model and the residuals.
 
 ```python
-result.plot_ppc(plot_components=True, n_sigmas=2)
+result.plot_ppc(components=True, n_sigmas=2)
 ```
 
 ![Posterior predictive plot](statics/fitting_example_ppc.png)
+
+`result.plot_ppc()` makes one figure per observation. To build figures of your own, the
+functions of [`jaxspec.plot`](../references/plots.md) draw into the axes you give
+them: the posterior predictive of one observation
+([`plot_ppc`][jaxspec.plot.plot_ppc]), its data
+([`plot_counts`][jaxspec.plot.plot_counts]), the counts of a model
+([`plot_model`][jaxspec.plot.plot_model]) and the residuals
+([`plot_residuals`][jaxspec.plot.plot_residuals]).
+
+```python
+import matplotlib.pyplot as plt
+from jaxspec.plot import plot_ppc
+
+fig, (top, bottom) = plt.subplots(2, 1, sharex=True, height_ratios=[3, 1])
+plot_ppc(result, "PN", ax=(top, bottom), components={"src.powerlaw_1": "Power law"})
+top.legend()
+```

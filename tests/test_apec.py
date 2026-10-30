@@ -1,12 +1,13 @@
 """Tests for the APEC additive component (the XSPEC apec model family)."""
 
-import flax.nnx as nnx
+import warnings
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from numpy.testing import assert_allclose, assert_array_equal
-from xspec_utils import APEC_CASES, as_pytest_params
 
 # The APEC table is a large artifact downloaded on first use.
 from jaxspec.model._additive import apec as _apec
@@ -14,10 +15,9 @@ from jaxspec.model._additive import apec as _apec
 if not _apec.table_is_available():
     pytest.skip("APEC table is neither cached nor reachable", allow_module_level=True)
 
+from jaxspec.model import additive
 from jaxspec.model._additive.apec import ELEMENT_SYMBOLS, VAPEC_SYMBOLS
 from jaxspec.model.additive import APEC
-from jaxspec.model.list import additive_components
-from jaxspec.model.multiplicative import Tbabs
 
 ENERGY = jnp.geomspace(0.5, 10.0, 1000)
 E_LOW, E_HIGH = ENERGY[:-1], ENERGY[1:]
@@ -29,24 +29,28 @@ ALL_VARIANTS = [
 ]
 
 
+def _values(component, **param_values):
+    """Every parameter value of the component: the given ones, else the initial ones."""
+    return {name: p.value for name, p in component.params().items()} | param_values
+
+
 def evaluate(component, e_low=E_LOW, e_high=E_HIGH, **param_values):
-    """Set parameter values on the component and return its per-bin photon flux."""
-    for key, value in param_values.items():
-        getattr(component, key).set_value(jnp.asarray(value))
-    return np.asarray(component.integrated_continuum(e_low, e_high))
+    """The per-bin photon flux of the component at these parameter values."""
+    values = _values(component, **param_values)
+    return np.asarray(component.integrated_continuum(e_low, e_high, **values))
 
 
 # --- Construction & registration ----------------------------------------------
 
 
 def test_registration():
-    assert additive_components["APEC"] is APEC
+    assert "APEC" in additive.__all__
 
 
 @pytest.mark.parametrize("broadening, abundances", ALL_VARIANTS)
 def test_parameter_sets(broadening, abundances):
     component = APEC(broadening=broadening, abundances=abundances)
-    params = {name for name, value in vars(component).items() if isinstance(value, nnx.Param)}
+    params = set(component.params())
 
     expected = {"kT", "redshift", "norm"}
     if broadening:
@@ -69,6 +73,11 @@ def test_invalid_arguments_raise():
         APEC(k_window="wide")
     with pytest.raises(ValueError, match="k_window"):
         APEC(k_window=0)
+    for line_chunks in (0, -3):
+        with pytest.raises(ValueError, match="line_chunks"):
+            APEC(line_chunks=line_chunks)
+    with pytest.raises(TypeError, match="broadening"):
+        APEC(velocity=300.0)
 
 
 # --- Flux evaluation -----------------------------------------------------------
@@ -102,8 +111,23 @@ def test_fixed_abund_scales_only_vapec_metals():
 def test_norm_linearity():
     component = APEC()
     assert_allclose(
-        evaluate(component, kT=5.0, norm=2e-3), 2 * evaluate(component, norm=1e-3), rtol=1e-7
+        evaluate(component, kT=5.0, norm=2e-3),
+        2 * evaluate(component, kT=5.0, norm=1e-3),
+        rtol=1e-7,
     )
+
+
+def test_single_precision_keeps_the_faint_continuum():
+    """Without float64, bins far above the continuum peak keep their precision."""
+    energy = np.linspace(0.3, 12.0, 2341)  # 5 eV bins
+    e_low, e_high = energy[:-1], energy[1:]
+    reference = evaluate(APEC(energy_band=(0.3, 12.0)), e_low, e_high, kT=1.0, abund=0.3)
+    with jax.enable_x64(False):
+        single = evaluate(APEC(energy_band=(0.3, 12.0)), e_low, e_high, kT=1.0, abund=0.3)
+
+    assert single.dtype == np.float32 and np.all(single > 0)
+    tail = e_low > 5.0
+    assert np.median(np.abs(single[tail] / reference[tail] - 1)) < 1e-3
 
 
 def test_zero_velocity_matches_unbroadened():
@@ -171,19 +195,28 @@ def test_suggest_k_window():
     assert component._suggest_k_window(linear_grid[:-1], linear_grid[1:]) > 32
 
 
-def test_k_window_auto_sizes_from_the_grid():
-    """``k_window="auto"`` resolves the window from the concrete grid it is evaluated on."""
+def test_prepare_sizes_the_window_from_the_grid():
+    """``prepare`` resolves ``k_window="auto"`` from the concrete grid, on a copy."""
     component = APEC(energy_band=(0.3, 10.0))
-    assert component._k_window is None
+    assert component.k_window is None
 
     log_grid = np.geomspace(0.3, 10.0, 2001)
-    evaluate(component, jnp.asarray(log_grid[:-1]), jnp.asarray(log_grid[1:]), kT=4.0)
-    assert component._auto_k == component._suggest_k_window(log_grid[:-1], log_grid[1:]) == 32
+    prepared = component.prepare(log_grid[:-1], log_grid[1:])
+    assert prepared.k_window == component._suggest_k_window(log_grid[:-1], log_grid[1:]) == 32
+    assert component.k_window is None and prepared.kT is component.kT
 
-    linear_grid = np.arange(0.3, 10.0, 0.002)  # a finer grid re-sizes the window
-    evaluate(component, jnp.asarray(linear_grid[:-1]), jnp.asarray(linear_grid[1:]), kT=4.0)
-    assert component._auto_k == component._suggest_k_window(linear_grid[:-1], linear_grid[1:])
-    assert component._auto_k > 32
+    linear_grid = np.arange(0.3, 10.0, 0.002)  # a finer grid needs a wider window
+    prepared = component.prepare(linear_grid[:-1], linear_grid[1:])
+    assert prepared.k_window == component._suggest_k_window(linear_grid[:-1], linear_grid[1:])
+    assert prepared.k_window > 32
+
+
+def test_prepare_warns_about_a_too_small_explicit_window():
+    linear_grid = np.arange(0.3, 10.0, 0.002)
+    component = APEC(energy_band=(0.3, 10.0), k_window=8)
+
+    with pytest.warns(UserWarning, match="smaller than"):
+        assert component.prepare(linear_grid[:-1], linear_grid[1:]) is component
 
 
 def test_k_window_auto_matches_explicit_window():
@@ -198,37 +231,32 @@ def test_k_window_auto_matches_explicit_window():
     assert_array_equal(auto, explicit)
 
 
-def test_k_window_auto_traced_grid_falls_back_then_reuses():
-    """A traced grid uses the default window until the same grid has been seen concretely."""
-    import warnings
-
-    import jax
-
+def test_traced_grid_needs_a_prepared_window():
+    """An auto window is never guessed under a trace: prepare the model on the grid first."""
     component = APEC(energy_band=(0.3, 10.0))
-    with pytest.warns(UserWarning, match="traced energy grid"):
-        jax.jit(lambda lo, hi: component.integrated_continuum(lo, hi))(E_LOW, E_HIGH)
-    assert component._auto_n_bins == -1  # nothing could be sized
+    values = _values(component, kT=4.0)
 
-    concrete = evaluate(component, kT=4.0)
-    assert component._auto_n_bins == E_LOW.shape[0]
+    with pytest.raises(ValueError, match="k_window='auto'"):
+        jax.jit(lambda lo, hi: component.integrated_continuum(lo, hi, **values))(E_LOW, E_HIGH)
+
+    prepared = component.prepare(E_LOW, E_HIGH)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # the sized window is reused: no fallback warning
-        traced = jax.jit(lambda lo, hi: component.integrated_continuum(lo, hi))(E_LOW, E_HIGH)
-    assert_array_equal(np.asarray(traced), concrete)
+        warnings.simplefilter("error")
+        traced = jax.jit(lambda lo, hi: prepared.integrated_continuum(lo, hi, **values))(
+            E_LOW, E_HIGH
+        )
+    assert_array_equal(np.asarray(traced), evaluate(component, kT=4.0))
 
 
-def test_tables_are_device_arrays_shared_off_the_nnx_tree():
-    """Components of one band share the runtime table by identity, outside the NNX state."""
-    import jax
-
+def test_tables_are_device_arrays_shared_by_identity():
+    """Components of one band share the runtime table; parameters are not array leaves."""
     first = APEC(energy_band=(0.5, 10.0))
     second = APEC(broadening=True, abundances="free", energy_band=(0.5, 10.0))
-    assert isinstance(first._tables.arrays["cont_F"], jax.Array)
-    assert first._tables.arrays["cont_F"] is second._tables.arrays["cont_F"]
-    assert nnx.clone(first)._tables is first._tables
-
-    _, _, other = nnx.split(first, nnx.Param, ...)
-    assert max(np.size(leaf) for leaf in jax.tree.leaves(other)) <= len(ELEMENT_SYMBOLS)
+    assert isinstance(first.tables["cont_F"], jax.Array)
+    assert first.tables["cont_F"] is second.tables["cont_F"]
+    for component in (first, second):
+        leaves = jax.tree.leaves(component)
+        assert all(leaf is not p for leaf in leaves for p in component.params().values())
 
 
 def test_energy_band_restriction():
@@ -243,8 +271,8 @@ def test_energy_band_restriction():
     from jaxspec.model._additive.apec import load_apec_table
 
     full_table = load_apec_table()
-    assert banded_component._tables.arrays["E0"].size < full_table["E0"].size
-    assert banded_component._tables.arrays["E_ref_edges"].size < full_table["E_ref_edges"].size
+    assert banded_component.tables["E0"].size < full_table["E0"].size
+    assert banded_component.tables["E_ref_edges"].size < full_table["E_ref_edges"].size
     assert_allclose(banded, full, rtol=1e-4, atol=full.max() * 1e-7)
 
 
@@ -263,21 +291,20 @@ def test_line_chunks_leave_the_flux_untouched(line_chunks):
 @pytest.mark.parametrize("line_chunks", [2, 3, 8])
 def test_line_chunks_are_exact_under_jit(line_chunks):
     """Line batching preserves JIT-compiled flux."""
-    import jax
 
     def flux(chunks):
         component = APEC(broadening=True, energy_band=(0.5, 10.0), line_chunks=chunks)
-        for name, value in dict(kT=4.0, velocity=300.0, redshift=0.05, norm=1e-3).items():
-            getattr(component, name).set_value(jnp.asarray(value))
-        return np.asarray(jax.jit(component.integrated_continuum)(E_LOW, E_HIGH))
+        prepared = component.prepare(E_LOW, E_HIGH)
+        values = _values(component, kT=4.0, velocity=300.0, redshift=0.05, norm=1e-3)
+        return np.asarray(
+            jax.jit(lambda lo, hi: prepared.integrated_continuum(lo, hi, **values))(E_LOW, E_HIGH)
+        )
 
     assert_array_equal(flux(line_chunks), flux(1))
 
 
 def test_line_chunks_leave_the_gradient_untouched():
     """Line batching preserves gradients."""
-    import jax
-
     from jaxspec.model._additive.apec import apec_flux, restricted_table
 
     static = restricted_table(0.5, 10.0)
@@ -324,8 +351,8 @@ def test_suggest_line_chunks_leaves_small_grids_alone():
     assert suggest_line_chunks(LINE_GRID_MIN_BATCHED, 1) == 1
     assert suggest_line_chunks(2 * LINE_GRID_MIN_BATCHED, 1) > 1
     assert suggest_line_chunks(35_000, 128) > suggest_line_chunks(35_000, 64)
-    assert APEC(energy_band=(0.5, 10.0), line_chunks=4)._line_chunks == 4
-    assert APEC(energy_band=(0.5, 10.0))._line_chunks is None
+    assert APEC(energy_band=(0.5, 10.0), line_chunks=4).line_chunks == 4
+    assert APEC(energy_band=(0.5, 10.0)).line_chunks is None
 
 
 def test_non_contiguous_bins_drop_gap_flux():
@@ -334,7 +361,9 @@ def test_non_contiguous_bins_drop_gap_flux():
     component = APEC()
 
     full = evaluate(component, jnp.asarray(energy[:-1]), jnp.asarray(energy[1:]), kT=6.0)
-    gapped = evaluate(component, jnp.asarray(energy[:-1][::2]), jnp.asarray(energy[1:][::2]))
+    gapped = evaluate(
+        component, jnp.asarray(energy[:-1][::2]), jnp.asarray(energy[1:][::2]), kT=6.0
+    )
 
     assert_allclose(gapped, full[::2], rtol=1e-5, atol=full.max() * 1e-7)
 
@@ -393,111 +422,3 @@ def test_golden_regression():
     )
 
     assert_allclose(got, golden, rtol=1e-3, atol=golden.max() * 1e-6)
-
-
-# --- Integration with the fitting machinery -------------------------------------
-
-
-def test_fakeit(obsconfs):
-    from numpy.random import default_rng
-
-    from jaxspec.data.util import fakeit_for_multiple_parameters
-
-    rng = default_rng(42)
-    size = 4
-    model = Tbabs() * APEC()
-    parameters = {
-        "tbabs_1.nh": rng.uniform(0.1, 0.4, size=size),
-        "apec_1.kT": rng.uniform(2.0, 8.0, size=size),
-        "apec_1.abund": rng.uniform(0.3, 1.5, size=size),
-        "apec_1.redshift": np.full(size, 0.01),
-        "apec_1.norm": rng.exponential(1e-3, size=size),
-    }
-
-    spectra = fakeit_for_multiple_parameters(obsconfs[0], model, parameters, apply_stat=False)
-
-    assert spectra.shape[0] == size
-    assert np.all(np.isfinite(spectra))
-
-
-@pytest.mark.slow
-def test_mcmc_smoke(obsconfs):
-    import numpyro.distributions as dist
-
-    from helpers import SHORT_MCMC_FIT
-
-    from jaxspec.fit import MCMCFitter
-
-    model = Tbabs() * APEC(energy_band=(0.3, 12.0))
-    prior = {
-        "spectrum.tbabs_1.nh": dist.Uniform(0.01, 1.0),
-        "spectrum.apec_1.kT": dist.Uniform(0.5, 10.0),
-        "spectrum.apec_1.abund": dist.Uniform(0.1, 2.0),
-        "spectrum.apec_1.redshift": dist.Uniform(0.0, 0.01),
-        "spectrum.apec_1.norm": dist.LogUniform(1e-8, 1e-2),
-    }
-
-    result = MCMCFitter(model, prior, obsconfs[0]).fit(**SHORT_MCMC_FIT)
-
-    assert np.all(np.isfinite(np.asarray(result.input_parameters["spectrum.apec_1.kT"])))
-
-
-# --- XSPEC comparison (requires a HEASOFT install with PyXSPEC) -----------------
-# Run via `bash scripts/run_xspec_tests.sh`; skips cleanly without XSPEC.
-
-
-@pytest.mark.xspec
-@pytest.mark.parametrize("case, pset", as_pytest_params(APEC_CASES))
-def test_apec_family_vs_xspec(case, pset):
-    """Every APEC variant against its XSPEC counterpart, evaluated live."""
-    pytest.importorskip("xspec")
-    from xspec_utils import assert_close_to_xspec
-
-    assert_close_to_xspec(case, pset)
-
-
-@pytest.mark.xspec
-@pytest.mark.slow
-def test_against_xspec_bvapec():
-    pytest.importorskip("xspec")
-    from xspec import AllModels, Model, Xset
-
-    Xset.chatter = 0
-    Xset.abund = "angr"
-    Xset.addModelString("APECROOT", "3.1.3")  # match the packaged table
-    Xset.addModelString("APECTHERMAL", "yes")
-    Xset.addModelString("APECBROADPSEUDO", "yes")
-
-    AllModels.clear()
-    AllModels.setEnergies("2.0 10.0 1000 lin")
-
-    xspec_model = Model("bvapec")
-    xspec_model.bvapec.kT = 6.0
-    xspec_model.bvapec.O = 1.3
-    xspec_model.bvapec.Si = 0.5
-    xspec_model.bvapec.Fe = 0.7
-    xspec_model.bvapec.Redshift = 0.05
-    xspec_model.bvapec.Velocity = 200.0
-    xspec_model.bvapec.norm = 1.0
-
-    edges = np.linspace(2.0, 10.0, 1001)
-    expected = np.array(xspec_model.values(0))  # per-bin integrated photon flux
-
-    got = evaluate(
-        APEC(broadening=True, abundances="free"),
-        jnp.asarray(edges[:-1]),
-        jnp.asarray(edges[1:]),
-        kT=6.0,
-        velocity=200.0,
-        redshift=0.05,
-        norm=1.0,
-        Fe=0.7,
-        O=1.3,
-        Si=0.5,
-    )
-
-    mask = expected > expected.max() * 1e-4
-    rel = np.abs(got[mask] - expected[mask]) / expected[mask]
-
-    assert np.median(rel) < 5e-3
-    assert np.percentile(rel, 99) < 3e-2

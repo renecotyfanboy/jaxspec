@@ -6,7 +6,8 @@ import pytest
 from astropy.io import fits
 from helpers import curated_params, data_directory
 
-from jaxspec.data import Instrument, ObsConfiguration, Observation
+from jaxspec.forward import Observation, load_response
+from jaxspec.plot import plot_counts
 
 # Reasons a curated file can't be exercised by a given operation (wrong headers,
 # or the file is a pha2). Centralised here so each case surfaces as a real skip
@@ -18,13 +19,10 @@ def test_loading_non_existent_files():
     path = "this/path/does/not/exist"
 
     with pytest.raises(FileNotFoundError):
-        Instrument.from_ogip_file(path)
+        load_response(path)
 
     with pytest.raises(FileNotFoundError):
-        Observation.from_pha_file(path)
-
-    with pytest.raises(FileNotFoundError):
-        ObsConfiguration.from_pha_file(path)
+        Observation.from_file(path)
 
 
 @pytest.mark.parametrize(
@@ -33,7 +31,7 @@ def test_loading_non_existent_files():
 )
 @pytest.mark.slow
 def test_loading_curated_data_files_from_pha(observation, curated_data_dir):
-    ObsConfiguration.from_pha_file(data_directory / observation["pha_path"])
+    Observation.from_file(data_directory / observation["pha_path"])
 
 
 @pytest.mark.parametrize(
@@ -42,17 +40,20 @@ def test_loading_curated_data_files_from_pha(observation, curated_data_dir):
 )
 @pytest.mark.slow
 def test_plot_curated_data_files_grouping(observation, curated_data_dir):
-    obs = Observation.from_pha_file(data_directory / observation["pha_path"])
+    # Some headers name no response file; the plot only needs the channel energies.
+    arf = observation.get("arf_path")
+    response = load_response(
+        data_directory / observation["rmf_path"],
+        data_directory / arf if arf is not None else None,
+    )
+    obs = Observation.from_file(data_directory / observation["pha_path"], response=response)
 
     if observation["name"] in ["XRISM/Resolve", "Hitomi/SXS"]:
-        obs.plot_counts()
-        plt.suptitle(observation["name"])
-        plt.show()
-
+        plot_counts(obs, step=True)
     else:
         obs.plot_grouping()
-        plt.suptitle(observation["name"])
-        plt.show()
+    plt.suptitle(observation["name"])
+    plt.show()
 
 
 @pytest.mark.parametrize(
@@ -61,13 +62,12 @@ def test_plot_curated_data_files_grouping(observation, curated_data_dir):
 )
 @pytest.mark.slow
 def test_loading_curated_data_files_from_pha_with_explicit_files(observation, curated_data_dir):
-    ObsConfiguration.from_pha_file(
-        data_directory / observation["pha_path"],
-        rmf_path=data_directory / observation["rmf_path"],
-        arf_path=data_directory / observation.get("arf_path", None)
-        if observation.get("arf_path", None) is not None
-        else None,
+    arf = observation.get("arf_path")
+    response = load_response(
+        data_directory / observation["rmf_path"],
+        data_directory / arf if arf is not None else None,
     )
+    Observation.from_file(data_directory / observation["pha_path"], response=response)
 
 
 @pytest.mark.parametrize(
@@ -78,38 +78,34 @@ def test_loading_curated_data_files_from_pha_with_explicit_files(observation, cu
 def test_plot_instruments_from_curated_data_files(observation, curated_data_dir):
     title = observation["name"]
 
-    if "arf_path" in observation.keys():
-        instrument = Instrument.from_ogip_file(
-            data_directory / observation["rmf_path"],
-            arf_path=data_directory / observation["arf_path"],
+    if "arf_path" in observation:
+        response = load_response(
+            data_directory / observation["rmf_path"], data_directory / observation["arf_path"]
         )
-        title += " (ARF included)"
+        response.arf.plot()
+        plt.suptitle(title + " (ARF included)")
+        plt.show()
     else:
-        instrument = Instrument.from_ogip_file(
-            data_directory / observation["rmf_path"], arf_path=None
-        )
-        title += " (no ARF included)"
-
-    instrument.plot_area()
-    plt.suptitle(title)
-    plt.show()
+        response = load_response(data_directory / observation["rmf_path"])
+    rmf = response.rmf
 
     # Resolve/SXS calorimeters have a near-diagonal redistribution that the
     # generic plot doesn't handle — skip that sub-step for them only.
     if observation["name"] not in ["XRISM/Resolve", "Hitomi/SXS"]:
-        instrument.plot_redistribution()
+        rmf.plot()
         plt.suptitle(observation["name"])
         plt.show()
 
 
 @pytest.mark.slow
-def test_plot_exemple_instruments(instruments: list[Instrument]):
-    for instrument in instruments:
+def test_plot_exemple_instruments(observations: list[Observation]):
+    for observation in observations:
+        arf, rmf = observation.response.arf, observation.response.rmf
         plt.figure(figsize=(10, 5))
         plt.subplot(121)
-        instrument.plot_redistribution()
+        rmf.plot()
         plt.subplot(122)
-        instrument.plot_area()
+        arf.plot()
         plt.show()
 
 
@@ -120,73 +116,21 @@ def test_plot_exemple_observations(observations: list[Observation]):
         plt.show()
 
 
-@pytest.fixture
-def file_with_no_grouping(tmp_path, curated_data_dir):
-    file_path = tmp_path / "no_grouping.fits"
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN_spectrum_grp20.fits", file_path)
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN.arf", tmp_path / "PN.arf")
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN.rmf", tmp_path / "PN.rmf")
-    shutil.copyfile(
-        data_directory / "XMM-Newton/EPIC-PN/PNbackground_spectrum.fits",
-        tmp_path / "PNbackground_spectrum.fits",
-    )
+@pytest.mark.slow
+@pytest.mark.parametrize("missing", ["GROUPING", "BACKSCAL", "AREASCAL"])
+def test_loading_file_without_a_required_entry(missing, tmp_path, curated_data_dir):
+    pn = data_directory / "XMM-Newton/EPIC-PN"
+    file_path = tmp_path / f"no_{missing.lower()}.fits"
+    shutil.copyfile(pn / "PN_spectrum_grp20.fits", file_path)
+    for sibling in ("PN.arf", "PN.rmf", "PNbackground_spectrum.fits"):
+        shutil.copyfile(pn / sibling, tmp_path / sibling)
 
     with fits.open(file_path) as hdul:
-        hdul[1].columns.del_col("GROUPING")
+        if missing == "GROUPING":
+            hdul[1].columns.del_col(missing)
+        else:
+            del hdul[1].header[missing]
         hdul.writeto(file_path, overwrite=True)
 
-    return file_path
-
-
-@pytest.mark.slow
-def test_loading_file_with_no_grouping(file_with_no_grouping):
     with pytest.raises(ValueError):
-        Observation.from_pha_file(file_with_no_grouping)
-
-
-@pytest.fixture
-def file_with_no_backscal(tmp_path, curated_data_dir):
-    file_path = tmp_path / "no_backscal.fits"
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN_spectrum_grp20.fits", file_path)
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN.arf", tmp_path / "PN.arf")
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN.rmf", tmp_path / "PN.rmf")
-    shutil.copyfile(
-        data_directory / "XMM-Newton/EPIC-PN/PNbackground_spectrum.fits",
-        tmp_path / "PNbackground_spectrum.fits",
-    )
-
-    with fits.open(file_path) as hdul:
-        del hdul[1].header["BACKSCAL"]
-        hdul.writeto(file_path, overwrite=True)
-
-    return file_path
-
-
-@pytest.mark.slow
-def test_loading_file_with_no_backscal(file_with_no_backscal):
-    with pytest.raises(ValueError):
-        Observation.from_pha_file(file_with_no_backscal)
-
-
-@pytest.fixture
-def file_with_no_areascal(tmp_path, curated_data_dir):
-    file_path = tmp_path / "no_areascal.fits"
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN_spectrum_grp20.fits", file_path)
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN.arf", tmp_path / "PN.arf")
-    shutil.copyfile(data_directory / "XMM-Newton/EPIC-PN/PN.rmf", tmp_path / "PN.rmf")
-    shutil.copyfile(
-        data_directory / "XMM-Newton/EPIC-PN/PNbackground_spectrum.fits",
-        tmp_path / "PNbackground_spectrum.fits",
-    )
-
-    with fits.open(file_path) as hdul:
-        del hdul[1].header["AREASCAL"]
-        hdul.writeto(file_path, overwrite=True)
-
-    return file_path
-
-
-@pytest.mark.slow
-def test_loading_file_with_no_areascal(file_with_no_areascal):
-    with pytest.raises(ValueError):
-        Observation.from_pha_file(file_with_no_areascal)
+        Observation.from_file(file_path)

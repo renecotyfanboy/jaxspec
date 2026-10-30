@@ -15,12 +15,14 @@ numpyro.set_platform("cpu")
 Let's build a model we want to fake and load an observation with the instrumental setup which should be applied
 
 ```python
-from jaxspec.model.additive import Powerlaw, Blackbodyrad
-from jaxspec.model.multiplicative import Tbabs
-from jaxspec.data import ObsConfiguration
+from jaxspec.forward import Model, Observation
+from jaxspec.model import Blackbodyrad, Powerlaw, Tbabs
 
-obsconf = ObsConfiguration.from_pha_file('obs_1.pha')
-model = Tbabs() * (Powerlaw() + Blackbodyrad())
+obs = Observation.from_file("obs_1.pha", name="obs")
+src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
+
+model = Model()
+model.add(obs, src)
 ```
 
 Let's do fakeit for a bunch of parameters
@@ -33,20 +35,22 @@ rng = default_rng(42)
 num_params = 10000
 
 parameters = {
-    "tbabs_1.nh": rng.uniform(0.1, 0.4, size=num_params),
-    "powerlaw_1.alpha": rng.uniform(1, 3, size=num_params),
-    "powerlaw_1.norm": rng.exponential(10 ** (-0.5), size=num_params),
-    "blackbodyrad_1.kT": rng.uniform(0.1, 3.0, size=num_params),
-    "blackbodyrad_1.norm": rng.exponential(10 ** (-3), size=num_params)
+    "src.tbabs_1.nh": rng.uniform(0.1, 0.4, size=num_params),
+    "src.powerlaw_1.alpha": rng.uniform(1, 3, size=num_params),
+    "src.powerlaw_1.norm": rng.exponential(10 ** (-0.5), size=num_params),
+    "src.blackbodyrad_1.kT": rng.uniform(0.1, 3.0, size=num_params),
+    "src.blackbodyrad_1.norm": rng.exponential(10 ** (-3), size=num_params)
 }
 ```
 
-And now we can fakeit!
+And now we can fakeit! The result holds the simulated counts of each observation of the
+model, here `spectra["obs"]`, with one spectrum per set of parameters. A parameter left
+out keeps its initial value.
 
 ```python
-from jaxspec.data.util import fakeit_for_multiple_parameters
+from jaxspec.forward import fakeit
 
-spectra = fakeit_for_multiple_parameters(obsconf, model, parameters)
+spectra = fakeit(model, parameters)["obs"]
 ```
 
 Let's plot some of the resulting spectra
@@ -57,7 +61,7 @@ import matplotlib.pyplot as plt
 plt.figure(figsize=(5,4))
 
 for i in range(10):
-    plt.step(obsconf.out_energies[0], spectra[i, :], where="post")
+    plt.step(obs.groups.e_min, spectra[i, :], where="post")
 
 plt.xlabel("Energy [keV]")
 plt.ylabel("Counts")
@@ -68,27 +72,24 @@ plt.loglog()
 
 ## Using only the instrument
 
-If you don't have any observation you can use as a reference, you can still build a mock [`ObsConfiguration`][jaxspec.data.obsconf.ObsConfiguration]
-using the instrument you want to use.
+If you don't have any observation you can use as a reference, you can still build a mock
+[`Observation`][jaxspec.forward.observation.Observation] from the response of the instrument
+you want to use.
 
 ```python
-from jaxspec.data import ObsConfiguration, Instrument
+from jaxspec.forward import load_response
 
-instrument = Instrument.from_ogip_file(
-    "instrument.rmf",
-    arf_path="instrument.arf"
-)
+response = load_response("instrument.rmf", arf="instrument.arf")
+mock = Observation.mock(response, exposure=1e5, name="mock")
 
-obsconf = ObsConfiguration.mock_from_instrument(
-    instrument,
-    exposure=1e5,
-)
+model = Model()
+model.add(mock, src)
 ```
 
-Then you can use this [`ObsConfiguration`][jaxspec.data.obsconf.ObsConfiguration] within `fakeit_for_multiple_parameters` as before.
+Then you can use this model within `fakeit` as before.
 
 ```python
-spectra = fakeit_for_multiple_parameters(obsconf, model, parameters)
+spectra = fakeit(model, parameters)["mock"]
 ```
 
 
@@ -152,7 +153,7 @@ sharded_parameters = jax.device_put(parameters, sharding)
 Then we can use these sharded parameters to compute the fakeits in parallel
 
 ```python
-fakeit_for_multiple_parameters(obsconf, model, sharded_parameters, apply_stat=False)
+fakeit(model, sharded_parameters, apply_stat=False)
 ```
 
 !!! info

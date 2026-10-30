@@ -60,11 +60,11 @@
 
     Add extra gains and shifts to account for the miscalibrations
 
--   [__Flexible prior setting__](flexible_priors.md)
+-   [__Setting the parameters__](parameters.md)
 
     ---
 
-    Per-observation scoping, tied parameters, joint priors, and callable priors.
+    Priors, fixed values, shared and linked parameters, and your own NumPyro model.
 
 -   [__Table models__](table_models.md)
 

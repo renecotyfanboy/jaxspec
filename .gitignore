@@ -217,6 +217,8 @@ Thumbs.db
 
 # Locally generated lookup tables (large; distributed via pooch, not the wheel).
 *.npz
+# 0.4 reference numbers for the 0.5 rewrite (tests/golden/capture.py); removed at 0.5.0.
+!tests/golden/*.npz
 
 # Assorted local scratch
 /.ai/

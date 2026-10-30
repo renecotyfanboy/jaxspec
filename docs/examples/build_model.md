@@ -7,8 +7,7 @@ your favorite spectral fitting library. The following example shows how to build
 models using additive and multiplicative components.
 
 ```python
-from jaxspec.model.additive import Powerlaw
-from jaxspec.model.multiplicative import Tbabs
+from jaxspec.model import Powerlaw, Tbabs
 
 model_simple = Tbabs() * Powerlaw()
 ```
@@ -17,14 +16,14 @@ These lines will build a simple absorbed powerlaw model. It can be
 represented with the following graph.
 
 ```mermaid
-graph LR
-    fd38dc8d-0084-4fab-a076-cefc682de13a("Tbabs (1)")
-    b23e9dcc-d80f-41ea-ba67-69cb15a8bd3f{"**x**"}
-    4a654b57-a412-4b5a-a095-099bfbba245e("Powerlaw (1)")
+flowchart LR
+    n0("Tbabs (1)")
+    n1{"×"}
+    n2("Powerlaw (1)")
+    n0 --> n1
+    n2 --> n1
     out("Output")
-    fd38dc8d-0084-4fab-a076-cefc682de13a --> b23e9dcc-d80f-41ea-ba67-69cb15a8bd3f
-    b23e9dcc-d80f-41ea-ba67-69cb15a8bd3f --> out
-    4a654b57-a412-4b5a-a095-099bfbba245e --> b23e9dcc-d80f-41ea-ba67-69cb15a8bd3f
+    n1 --> out
 ```
 
 Using the Additive and Multiplicative components defined in `jaxspec`, you can
@@ -32,8 +31,7 @@ build arbitrary complex models, in the same fashion as you would do in other
 spectral fitting libraries.
 
 ```python
-from jaxspec.model.additive import Blackbody, Powerlaw
-from jaxspec.model.multiplicative import Tbabs, Phabs
+from jaxspec.model import Blackbody, Phabs, Powerlaw, Tbabs
 
 model_complex = Tbabs() * (Powerlaw() + Phabs() * Blackbody()) + Blackbody()
 ```
@@ -41,27 +39,192 @@ model_complex = Tbabs() * (Powerlaw() + Phabs() * Blackbody()) + Blackbody()
 This build the following model
 
 ```mermaid
-graph LR
-    42d43fd8-597d-4e3e-9dc7-291e4fcafb5c("Tbabs (1)")
-    a7e5876d-e812-4abb-af8b-c5f73c3958fb{"**x**"}
-    bdbbcb80-01c5-4ebc-9b1b-0f42984b42b5("Powerlaw (1)")
-    bf37c5ee-cccd-4553-aca2-0135d49a8956{"**+**"}
-    27c4e284-6238-4dd2-8f2a-6c8fc96a23f6("Phabs (1)")
-    c4b385da-040d-475a-a7b2-1137db3a2807{"**x**"}
-    36aa2fbf-8713-4e9b-a488-be7910c864c7("Blackbody (1)")
-    d357476a-e6c5-4730-b37d-ba872cd1d4cf{"**+**"}
-    0383b40b-0e6d-4bad-878a-0687e7ce2b94("Blackbody (2)")
+flowchart LR
+    n0("Tbabs (1)")
+    n1{"×"}
+    n2("Powerlaw (1)")
+    n3{"+"}
+    n4("Phabs (1)")
+    n5{"×"}
+    n6("Blackbody (1)")
+    n7{"+"}
+    n8("Blackbody (2)")
+    n0 --> n1
+    n1 --> n7
+    n2 --> n3
+    n3 --> n1
+    n4 --> n5
+    n5 --> n3
+    n6 --> n5
+    n8 --> n7
     out("Output")
-    42d43fd8-597d-4e3e-9dc7-291e4fcafb5c --> a7e5876d-e812-4abb-af8b-c5f73c3958fb
-    a7e5876d-e812-4abb-af8b-c5f73c3958fb --> d357476a-e6c5-4730-b37d-ba872cd1d4cf
-    bdbbcb80-01c5-4ebc-9b1b-0f42984b42b5 --> bf37c5ee-cccd-4553-aca2-0135d49a8956
-    bf37c5ee-cccd-4553-aca2-0135d49a8956 --> a7e5876d-e812-4abb-af8b-c5f73c3958fb
-    27c4e284-6238-4dd2-8f2a-6c8fc96a23f6 --> c4b385da-040d-475a-a7b2-1137db3a2807
-    c4b385da-040d-475a-a7b2-1137db3a2807 --> bf37c5ee-cccd-4553-aca2-0135d49a8956
-    36aa2fbf-8713-4e9b-a488-be7910c864c7 --> c4b385da-040d-475a-a7b2-1137db3a2807
-    d357476a-e6c5-4730-b37d-ba872cd1d4cf --> out
-    0383b40b-0e6d-4bad-878a-0687e7ce2b94 --> d357476a-e6c5-4730-b37d-ba872cd1d4cf
+    n7 --> out
 ```
+
+## Setting the parameters
+
+Each parameter can be set when its component is created:
+
+- a distribution makes it free, with this prior;
+- a number fixes it;
+- the parameter of another component shares it.
+
+```python
+import numpyro.distributions as dist
+
+src = (
+    Tbabs(nh=dist.Uniform(0, 1))
+    * (Powerlaw(alpha=dist.Uniform(0, 5), norm=dist.LogUniform(1e-5, 1e-2)) + Blackbody(kT=0.5))
+).named("src")
+```
+
+The name given with `named` prefixes the names of the parameters: `src.tbabs_1.nh`,
+`src.powerlaw_1.alpha`, and so on. Components are numbered by type, in the order they
+appear in the model, unless they are given a name: `Powerlaw(name="hard")` gives
+`src.hard.alpha`.
+
+## From the model to the observations
+
+A spectral model gives a spectrum. What is fitted is the number of counts that each
+observation should record: the spectrum goes through the response of the instrument
+and is multiplied by the exposure. The [`Model`][jaxspec.forward.model.Model] is the
+graph of these steps, built path by path.
+
+```python
+from jaxspec.forward import Model, load_example_observations
+
+observations = load_example_observations("NGC7793_ULX4_ALL")
+
+model = Model()
+for obs in observations.values():
+    model.add(obs, src)
+```
+
+[`add`][jaxspec.forward.model.Model.add] adds the path from `src` to `obs` through the
+response named in the header of the observation, `obs.response`. The same path can be
+written node by node with [`add_path`][jaxspec.forward.model.Model.add_path]:
+`model.add_path(src, obs.response, obs.exposure, obs)`.
+
+In JupyterLab, displaying `model` draws its graph, and `model.to_mermaid()` gives its
+[mermaid](https://mermaid.js.org) code:
+
+```mermaid
+flowchart LR
+    subgraph n0 ["src"]
+        n0_0("Tbabs (1)")
+        n0_1{"×"}
+        n0_2("Powerlaw (1)")
+        n0_3{"+"}
+        n0_4("Blackbody (1)")
+        n0_0 --> n0_1
+        n0_2 --> n0_3
+        n0_3 --> n0_1
+        n0_4 --> n0_3
+    end
+    n1[["PN_response"]]
+    n2[/"PN_exposure"/]
+    n3[("PN")]
+    n4[["MOS1_response"]]
+    n5[/"MOS1_exposure"/]
+    n6[("MOS1")]
+    n7[["MOS2_response"]]
+    n8[/"MOS2_exposure"/]
+    n9[("MOS2")]
+    n0_1 --> n1
+    n0_1 --> n4
+    n0_1 --> n7
+    n1 --> n2
+    n2 --> n3
+    n4 --> n5
+    n5 --> n6
+    n7 --> n8
+    n8 --> n9
+```
+
+## Instrument effects
+
+The response of an observation is an [`Instrument`][jaxspec.forward.response.Instrument].
+To fit how an instrument departs from its nominal calibration, build another instrument
+from it with effects, e.g. a constant factor and a shift of the energy scale on one
+camera:
+
+```python
+from jaxspec.forward import Instrument
+from jaxspec.model import ConstantGain, ConstantShift
+
+mos1 = observations["MOS1"]
+calibrated = Instrument(
+    mos1.response,
+    ConstantGain(factor=dist.Uniform(0.8, 1.2)),
+    ConstantShift(offset=dist.Uniform(-0.05, 0.05)),
+    name="MOS1_cal",
+)
+
+model = Model()
+model.add(observations["PN"], src)
+model.add(mos1, src, calibrated)
+```
+
+The calibrated instrument is drawn with its effects:
+
+```mermaid
+flowchart LR
+    subgraph n0 ["src"]
+        n0_0("Tbabs (1)")
+        n0_1{"×"}
+        n0_2("Powerlaw (1)")
+        n0_3{"+"}
+        n0_4("Blackbody (1)")
+        n0_0 --> n0_1
+        n0_2 --> n0_3
+        n0_3 --> n0_1
+        n0_4 --> n0_3
+    end
+    n1[["PN_response"]]
+    n2[/"PN_exposure"/]
+    n3[("PN")]
+    subgraph n4 ["MOS1_cal"]
+        n4_0("ConstantGain (1)")
+        n4_1("ConstantShift (1)")
+    end
+    n5[/"MOS1_exposure"/]
+    n6[("MOS1")]
+    n0_1 --> n1
+    n0_1 --> n4
+    n1 --> n2
+    n2 --> n3
+    n4 --> n5
+    n5 --> n6
+```
+
+The parameters are named after the instrument, like the components of a spectral model:
+`MOS1_cal.constantgain_1.factor` and `MOS1_cal.constantshift_1.offset`. The same effect
+in two instruments shares its parameters. [`Pileup`][jaxspec.model.instrument.Pileup]
+is an effect too; it applies to everything entering its instrument.
+
+An effect of your own is written like a component. It redefines the step of the
+response it acts on: [`shift`][jaxspec.model.instrument.InstrumentEffect.shift] (the
+energies the model is evaluated at),
+[`gain`][jaxspec.model.instrument.InstrumentEffect.gain] (a factor per energy bin),
+[`rate`][jaxspec.model.instrument.InstrumentEffect.rate] (what the detector records),
+[`redistribution`][jaxspec.model.instrument.InstrumentEffect.redistribution] or
+[`channels`][jaxspec.model.instrument.InstrumentEffect.channels]. For instance, an
+effective area tilted with energy:
+
+```python
+from jaxspec.model import InstrumentEffect
+from jaxspec.model.node import Param, param
+
+class Tilt(InstrumentEffect):
+    dgamma: Param = param(0.0)
+
+    def gain(self, energy, *, dgamma):
+        return energy**-dgamma
+
+tilted = Instrument(mos1.response, Tilt(dgamma=dist.Uniform(-0.1, 0.1)), name="MOS1_tilt")
+```
+
+`model.parameters` lists every parameter of the graph, with its prior or its value.
 
 ## Build a custom component
 
@@ -82,51 +245,70 @@ most of the `numpy` functions and a lot of `scipy` functions (see [here](https:/
 
 ```python
 import jax.numpy as jnp
-import flax.nnx as nnx
 from jaxspec.model.abc import AdditiveComponent
+from jaxspec.model.node import Param, param
 
 class MyComponent(AdditiveComponent):
-    def __init__(self):
-        self.K = nnx.Param(0.5)
-        self.E0 = nnx.Param(1.0)
-        self.E1 = nnx.Param(1.0)
-    def continuum(self, energy):
-        return self.K * jnp.sin(energy / self.E0) * jnp.exp(-energy / self.E1)
+    K: Param = param(0.5)
+    E0: Param = param(1.0)
+    E1: Param = param(1.0)
+
+    def continuum(self, energy, *, K, E0, E1):
+        return K * jnp.sin(energy / E0) * jnp.exp(-energy / E1)
 ```
 
 Let's understand in depth this code snippet. First, we define a class that inherits from [`AdditiveComponent`][jaxspec.model.abc.AdditiveComponent].
-This class is an abstract class that defines the interface of an additive component. This interface is composed of two methods: [`continuum`][jaxspec.model.abc.AdditiveComponent.continuum] and [`integrated_continuum`][jaxspec.model.abc.AdditiveComponent.integrated_continuum].
-These functions will be called by the model to compute the defined continuum and integrate it, and add the integrated continuum.
+Each parameter is declared with its default value, and its value is given to the
+methods of the component as a keyword argument of the same name.
+A component describes its spectrum with one of three methods:
+
+- [`continuum`][jaxspec.model.abc.AdditiveComponent.continuum] gives the spectrum at given energies. The model integrates it numerically over each energy bin.
+- [`integrated_continuum`][jaxspec.model.abc.AdditiveComponent.integrated_continuum] gives the flux in each energy bin directly.
+- [`cumulative_continuum`][jaxspec.model.abc.AdditiveComponent.cumulative_continuum] gives a primitive of the spectrum. The model computes it once at each bin edge and takes the differences, which is exact and faster than integrating the continuum.
+
+If you know the primitive of your spectrum, prefer `cumulative_continuum`. For our example it is known, so the component can also be written as:
+
+```python
+class MyComponent(AdditiveComponent):
+    K: Param = param(0.5)
+    E0: Param = param(1.0)
+    E1: Param = param(1.0)
+
+    def cumulative_continuum(self, energy, *, K, E0, E1):
+        a, b = 1 / E1, 1 / E0
+        wave = a * jnp.sin(b * energy) + b * jnp.cos(b * energy)
+        return -K * jnp.exp(-a * energy) * wave / (a**2 + b**2)
+```
+
+You can also define `continuum` together with one of the other two, for instance a smooth continuum plus lines computed bin by bin: the model adds them. Just describe each part of the spectrum only once.
 
 To do a quick summary of what is required to build a custom component, we need to:
 
  1. Inherit from [`AdditiveComponent`][jaxspec.model.abc.AdditiveComponent]
- 2. Implement the [`continuum`][jaxspec.model.abc.AdditiveComponent.continuum] method (optional)
- 3. Implement the [`integrated_continuum`][jaxspec.model.abc.AdditiveComponent.integrated_continuum] method (optional)
- 4. Ensure that the parameters to fit are defined using [`nnx.Param`][flax.nnx.Param]
+ 2. Implement [`continuum`][jaxspec.model.abc.AdditiveComponent.continuum], [`integrated_continuum`][jaxspec.model.abc.AdditiveComponent.integrated_continuum] or [`cumulative_continuum`][jaxspec.model.abc.AdditiveComponent.cumulative_continuum]
+ 3. Declare the parameters with [`param`][jaxspec.model.node.param], and take their values as keyword arguments
 
 And that's all. The newly created component is directly combinable with other components, and can be used to build more complex spectral model.
 
 ```python
-from jaxspec.model.additive import Powerlaw
-from jaxspec.model.multiplicative import Tbabs
+from jaxspec.model import Powerlaw, Tbabs
 
 model = Tbabs() * (Powerlaw() + MyComponent())
 ```
 
 ```mermaid
-graph LR
-    f816ddff-ba64-4022-93d2-5d772b97a31c("Tbabs (1)")
-    711387a2-7d95-4c1c-af7e-ae263e8fc049{**x**}
-    261fdd93-cdb0-46f8-9006-84d9bc83bbcf("Powerlaw (1)")
-    af00f991-37be-4598-b3bc-7e67c0e4ff3e{**+**}
-    86346cd5-1c46-4fce-9c9c-b4f1d34cbce0("Mycomponent (1)")
+flowchart LR
+    n0("Tbabs (1)")
+    n1{"×"}
+    n2("Powerlaw (1)")
+    n3{"+"}
+    n4("MyComponent (1)")
+    n0 --> n1
+    n2 --> n3
+    n3 --> n1
+    n4 --> n3
     out("Output")
-    f816ddff-ba64-4022-93d2-5d772b97a31c --> 711387a2-7d95-4c1c-af7e-ae263e8fc049
-    711387a2-7d95-4c1c-af7e-ae263e8fc049 --> out
-    261fdd93-cdb0-46f8-9006-84d9bc83bbcf --> af00f991-37be-4598-b3bc-7e67c0e4ff3e
-    af00f991-37be-4598-b3bc-7e67c0e4ff3e --> 711387a2-7d95-4c1c-af7e-ae263e8fc049
-    86346cd5-1c46-4fce-9c9c-b4f1d34cbce0 --> af00f991-37be-4598-b3bc-7e67c0e4ff3e
+    n1 --> out
 ```
 
 ### Multiplicative component
@@ -138,56 +320,14 @@ $$
 \end{align}
 $$
 
-The same logic applies, you must inherit from the [`MultiplicativeComponent`][jaxspec.model.multiplicative.MultiplicativeComponent] and implement the [`factor`][jaxspec.model.abc.MultiplicativeComponent.factor] method.
+The same logic applies, you must inherit from the [`MultiplicativeComponent`][jaxspec.model.abc.MultiplicativeComponent] and implement the [`factor`][jaxspec.model.abc.MultiplicativeComponent.factor] method.
 
 ```python
 from jaxspec.model.abc import MultiplicativeComponent
 
 class MyFactor(MultiplicativeComponent):
-    def __init__(self):
-        self.E0 = nnx.Param(1.0)
-    def factor(self, energy):
-        return jnp.abs(jnp.cos(energy / self.E0))
+    E0: Param = param(1.0)
+
+    def factor(self, energy, *, E0):
+        return jnp.abs(jnp.cos(energy / E0))
 ```
-
-## Inspecting a model
-
-```python
-from jaxspec.model.additive import Diskbb, Powerlaw
-from jaxspec.model.multiplicative import Tbabs
-
-model = Tbabs() * (Powerlaw() + Diskbb(flux_band=(0.1, 30.0)))
-print(model.parameters)  # tbabs_1.nh, powerlaw_1.alpha, diskbb_1.Tin, ...
-print(model.branches)
-print(model.to_mermaid())
-```
-
-`model.parameters` gives the current value of each parameter, `model.branches` the name
-of each additive branch (e.g. `tbabs_1*powerlaw_1`), and `model.graph` a copy of the
-expression graph. Values are set through the components, e.g.
-`model.powerlaw_1.norm.set_value(0.002)`.
-
-Adding emission to a factor, or multiplying two emission components, raises an error.
-Each component can appear only once in a model: reusing an instance, as in
-`model + model` or `t * Powerlaw() + t * Blackbody()`, raises an error. Create one
-component per use, and use a [tied parameter](flexible_priors.md#tied-parameters) to
-share a value between them.
-
-## Working energy grids
-
-`BayesianModel` and the fitters accept an `energy_grid` of bin edges in keV. The model is
-then evaluated once on this grid, and each response bin receives the photons of the grid
-bins it overlaps, in proportion to the overlap:
-
-```python
-import numpy as np
-from jaxspec.fit import BayesianModel
-
-# `prior` and `observations` are the usual prior dictionary and loaded data.
-fit_model = BayesianModel(
-    model, prior, observations, energy_grid=np.geomspace(0.1, 30.0, 2001)
-)
-```
-
-Response bins outside the grid receive nothing: make it cover the whole response band,
-with bins fine enough to resolve narrow lines.

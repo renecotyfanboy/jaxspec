@@ -12,28 +12,24 @@ numpyro.set_host_device_count(4)
 numpyro.set_platform("cpu")
 
 import numpyro.distributions as dist
-import matplotlib.pyplot as plt
-import jax.numpy as jnp
-from jaxspec.data.util import load_example_obsconf
 from jaxspec.fit import MCMCFitter
-from jaxspec.model.additive import Powerlaw, Blackbodyrad
-from jaxspec.model.multiplicative import Tbabs
+from jaxspec.forward import Model, load_example_observations
+from jaxspec.model import Blackbodyrad, Param, Powerlaw, Tbabs
 
-spectral_model = Tbabs() * (Powerlaw() + Blackbodyrad())
+ulx_observations = load_example_observations("NGC7793_ULX4_ALL")
 
-# The `[*]` suffix on a key gives that parameter an independent draw per
-# observation; see [Flexible prior setting](../examples/flexible_priors.md).
-prior = {
-    "spectrum.powerlaw_1.alpha": dist.Uniform(0, 5),
-    "spectrum.powerlaw_1.norm[*]": dist.LogUniform(1e-6, 1e-3),
-    "spectrum.blackbodyrad_1.kT": dist.Uniform(0.3, 3),
-    "spectrum.blackbodyrad_1.norm": dist.LogUniform(1e-2, 1e3),
-    "spectrum.tbabs_1.nh": 0.2,
-}
+# One model per observation, sharing every parameter but the powerlaw normalisation;
+# see [Setting the parameters](../examples/parameters.md).
+tbabs = Tbabs(nh=0.2)
+alpha = Param(1.7, prior=dist.Uniform(0, 5))
+bbody = Blackbodyrad(kT=dist.Uniform(0.3, 3), norm=dist.LogUniform(1e-2, 1e3))
 
-ulx_observations = load_example_obsconf("NGC7793_ULX4_ALL")
-fitter = MCMCFitter(spectral_model, prior, ulx_observations)
-result = fitter.fit(num_samples=1_000)
+model = Model()
+for name, obs in ulx_observations.items():
+    powerlaw = Powerlaw(alpha=alpha, norm=dist.LogUniform(1e-6, 1e-3))
+    model.add(obs, (tbabs * (powerlaw + bbody)).named(f"src_{name}"))
+
+result = MCMCFitter(model).fit(num_samples=1_000)
 ```
 
 ## Evaluate the true model
@@ -43,9 +39,7 @@ You should look at [`SpectralModel.photon_flux`][jaxspec.model.abc.SpectralModel
 
 ```python
 import jax.numpy as jnp
-import matplotlib.pyplot as plt
-from jaxspec.model.additive import Blackbodyrad
-from jaxspec.model.multiplicative import Tbabs
+from jaxspec.model import Blackbodyrad, Tbabs
 
 spectral_model = Tbabs() * Blackbodyrad()
 
@@ -63,9 +57,9 @@ energy_flux = spectral_model.energy_flux(energies[:-1], energies[1:], params=par
 
 ## Compute model photon flux, energy flux and luminosity
 
-You should look at [`FitResult.photon_flux`][jaxspec.analysis.results.FitResult.photon_flux],
-[`FitResult.energy_flux`][jaxspec.analysis.results.FitResult.energy_flux], and
-[`FitResult.luminosity`][jaxspec.analysis.results.FitResult.luminosity]
+You should look at [`FitResult.photon_flux`][jaxspec.result.FitResult.photon_flux],
+[`FitResult.energy_flux`][jaxspec.result.FitResult.energy_flux], and
+[`FitResult.luminosity`][jaxspec.result.FitResult.luminosity]
 
 ## Save and load inference results
 

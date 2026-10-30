@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from functools import cache
+from typing import ClassVar
 
-import flax.nnx as nnx
+import equinox as eqx
 import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
@@ -11,25 +12,48 @@ from astropy.table import Table
 
 from ..util.online_storage import table_manager
 from .abc import MultiplicativeComponent
+from .node import Param, param
+
+__all__ = [
+    "Expfac",
+    "FDcut",
+    "Gabs",
+    "Highecut",
+    "MultiplicativeConstant",
+    "Phabs",
+    "Tbabs",
+    "Tbpcf",
+    "Wabs",
+    "Zedge",
+    "zTbabs",
+]
 
 
 @cache
 def _load_xsect(filename: str) -> tuple[np.ndarray, np.ndarray]:
     """Load a photoelectric cross-section table as ``(energy, sigma)``.
 
-    Cached because several components read the same file — ``Tbabs``, ``zTbabs`` and
-    ``Tbpcf`` all use the Wilms table — and the FITS was otherwise re-read and re-parsed
-    on *every* component instantiation.
-
-    Returns plain ``np.ndarray``s, per the lookup-table convention: they must not become
-    ``nnx.Variable`` state. Sharing one array by identity across instances is exactly what
-    that convention wants, since ``nnx.clone`` then shares it across per-observation
-    replicas instead of deep-copying.
+    Cached, so that each file is read once however many components use it (``Tbabs``,
+    ``zTbabs`` and ``Tbpcf`` share the Wilms table). Returns plain ``np.ndarray``s, shared
+    by identity across instances, so that an evaluation receives each table once.
     """
     table = Table.read(table_manager.fetch(filename))
     return (
         np.asarray(table["ENERGY"], dtype=np.float64),
         np.asarray(table["SIGMA"], dtype=np.float64),
+    )
+
+
+def _interp_loglog(log_energy, table_energy, table_sigma):
+    """The cross-section at ``exp(log_energy)``, interpolated and extrapolated in log-log."""
+    return jnp.exp(
+        jnp.interp(
+            log_energy,
+            jnp.log(table_energy),
+            jnp.log(table_sigma),
+            left="extrapolate",
+            right="extrapolate",
+        )
     )
 
 
@@ -42,11 +66,10 @@ class MultiplicativeConstant(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
-        self.norm = nnx.Param(1.0)
+    norm: Param = param(1.0)
 
-    def factor(self, energy):
-        return self.norm
+    def factor(self, energy, *, norm):
+        return norm
 
 
 class Expfac(MultiplicativeComponent):
@@ -65,13 +88,12 @@ class Expfac(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
-        self.A = nnx.Param(1.0)
-        self.f = nnx.Param(1.0)
-        self.E_c = nnx.Param(1.0)
+    A: Param = param(1.0)
+    f: Param = param(1.0)
+    E_c: Param = param(1.0)
 
-    def factor(self, energy):
-        return jnp.where(energy >= self.E_c, 1.0 + self.A * jnp.exp(-self.f * energy), 1.0)
+    def factor(self, energy, *, A, f, E_c):
+        return jnp.where(energy >= E_c, 1.0 + A * jnp.exp(-f * energy), 1.0)
 
 
 class Tbabs(MultiplicativeComponent):
@@ -93,22 +115,18 @@ class Tbabs(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
+    nh: Param = param(1.0)
+    _energy: np.ndarray = eqx.field(repr=False)
+    _sigma: np.ndarray = eqx.field(repr=False)
+
+    def __init__(self, *, nh=None, name=None):
         self._energy, self._sigma = _load_xsect("xsect_tbabs_wilm.fits")
-        self.nh = nnx.Param(1.0)
+        self.nh = nh
+        self.name = name
 
-    def factor(self, energy):
-        sigma = jnp.exp(
-            jnp.interp(
-                jnp.log(energy),
-                jnp.log(self._energy),
-                jnp.log(self._sigma),
-                left="extrapolate",
-                right="extrapolate",
-            )
-        )
-
-        return jnp.exp(-self.nh * sigma)
+    def factor(self, energy, *, nh):
+        sigma = _interp_loglog(jnp.log(energy), self._energy, self._sigma)
+        return jnp.exp(-nh * sigma)
 
 
 class zTbabs(MultiplicativeComponent):
@@ -132,27 +150,47 @@ class zTbabs(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
+    nh: Param = param(1.0)
+    z: Param = param(0.0)
+    _energy: np.ndarray = eqx.field(repr=False)
+    _sigma: np.ndarray = eqx.field(repr=False)
+
+    def __init__(self, *, nh=None, z=None, name=None):
         self._energy, self._sigma = _load_xsect("xsect_tbabs_wilm.fits")
-        self.nh = nnx.Param(1.0)
-        self.z = nnx.Param(0.0)
+        self.nh = nh
+        self.z = z
+        self.name = name
 
-    def factor(self, energy):
-        z = jnp.asarray(self.z)
-        sigma = jnp.exp(
-            jnp.interp(
-                jnp.log(energy) + jnp.log1p(z),
-                jnp.log(self._energy),
-                jnp.log(self._sigma),
-                left="extrapolate",
-                right="extrapolate",
-            )
+    def factor(self, energy, *, nh, z):
+        sigma = _interp_loglog(jnp.log(energy) + jnp.log1p(z), self._energy, self._sigma)
+        return jnp.exp(-nh * sigma)
+
+
+class _TabulatedAbsorption(MultiplicativeComponent):
+    """Photoelectric absorption by the cross-sections of the table ``_table``, interpolated
+    linearly inside it and extrapolated in log-log outside it."""
+
+    _table: ClassVar[str]
+    nh: Param = param(1.0)
+    _energy: np.ndarray = eqx.field(repr=False)
+    _sigma: np.ndarray = eqx.field(repr=False)
+
+    def __init__(self, *, nh=None, name=None):
+        self._energy, self._sigma = _load_xsect(self._table)
+        self.nh = nh
+        self.name = name
+
+    def factor(self, energy, *, nh):
+        inside = (energy >= self._energy[0]) & (energy <= self._energy[-1])
+        sigma = jnp.where(
+            inside,
+            jnp.interp(energy, self._energy, self._sigma),
+            _interp_loglog(jnp.log(energy), self._energy, self._sigma),
         )
+        return jnp.exp(-nh * sigma)
 
-        return jnp.exp(-self.nh * sigma)
 
-
-class Phabs(MultiplicativeComponent):
+class Phabs(_TabulatedAbsorption):
     r"""
     A photoelectric absorption model.
 
@@ -161,17 +199,10 @@ class Phabs(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
-        self._energy, self._sigma = _load_xsect("xsect_phabs_aspl.fits")
-        self.nh = nnx.Param(1.0)
-
-    def factor(self, energy):
-        sigma = jnp.interp(energy, self._energy, self._sigma, left=1e9, right=0.0)
-
-        return jnp.exp(-self.nh * sigma)
+    _table = "xsect_phabs_aspl.fits"
 
 
-class Wabs(MultiplicativeComponent):
+class Wabs(_TabulatedAbsorption):
     r"""
     A photo-electric absorption using Wisconsin (Morrison & McCammon 1983) cross-sections.
 
@@ -179,14 +210,7 @@ class Wabs(MultiplicativeComponent):
         * $N_{\text{H}}$ (`nh`) $\left[\frac{\text{atoms}~10^{22}}{\text{cm}^2}\right]$ : Equivalent hydrogen column density
     """
 
-    def __init__(self):
-        self._energy, self._sigma = _load_xsect("xsect_wabs_angr.fits")
-        self.nh = nnx.Param(1.0)
-
-    def factor(self, energy):
-        sigma = jnp.interp(energy, self._energy, self._sigma, left=1e9, right=0.0)
-
-        return jnp.exp(-self.nh * sigma)
+    _table = "xsect_wabs_angr.fits"
 
 
 class Gabs(MultiplicativeComponent):
@@ -208,24 +232,20 @@ class Gabs(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
-        self.tau = nnx.Param(1.0)
-        self.sigma = nnx.Param(1.0)
-        self.E0 = nnx.Param(1.0)
+    tau: Param = param(1.0)
+    sigma: Param = param(1.0)
+    E0: Param = param(1.0)
 
-    def g(self, E):
+    def g(self, E, *, sigma, E0):
+        """The line profile: a Gaussian of unit integral over E > 0."""
         return (
             2
-            / (
-                self.sigma
-                * jnp.sqrt(2 * jnp.pi)
-                * (1 - jsp.erf(-self.E0 / (self.sigma * jnp.sqrt(2))))
-            )
-            * jnp.exp(-((E - self.E0) ** 2) / (2 * self.sigma**2))
+            / (sigma * jnp.sqrt(2 * jnp.pi) * (1 - jsp.erf(-E0 / (sigma * jnp.sqrt(2)))))
+            * jnp.exp(-((E - E0) ** 2) / (2 * sigma**2))
         )
 
-    def factor(self, energy):
-        return jnp.exp(-self.tau * self.g(energy))
+    def factor(self, energy, *, tau, sigma, E0):
+        return jnp.exp(-tau * self.g(energy, sigma=sigma, E0=E0))
 
 
 class Highecut(MultiplicativeComponent):
@@ -242,12 +262,12 @@ class Highecut(MultiplicativeComponent):
         * $E_f$ (`Ef`) $\left[\text{keV}\right]$ : Folding energy
     """
 
-    def __init__(self):
-        self.Ec = nnx.Param(1.0)
-        self.Ef = nnx.Param(1.0)
+    Ec: Param = param(1.0)
+    Ef: Param = param(1.0)
 
-    def factor(self, energy):
-        return jnp.where(energy <= self.Ec, 1.0, jnp.exp((self.Ec - energy) / self.Ef))
+    def factor(self, energy, *, Ec, Ef):
+        # The exponent is clipped at 0, rather than masked, so it never overflows.
+        return jnp.exp(jnp.minimum(Ec - energy, 0.0) / Ef)
 
 
 class Zedge(MultiplicativeComponent):
@@ -255,8 +275,8 @@ class Zedge(MultiplicativeComponent):
     A redshifted absorption edge model.
 
     $$
-        \mathcal{M}(E) = \begin{cases} \exp \left( -D \left(\frac{E(1+z)}{E_c}\right)^3 \right)
-        & \text{if $E > E_c$}\\ 1 & \text{if $E < E_c$}\end{cases}
+        \mathcal{M}(E) = \begin{cases} \exp \left( -D \left(\frac{E(1+z)}{E_c}\right)^{-3} \right)
+        & \text{if $E(1+z) \geq E_c$}\\ 1 & \text{if $E(1+z) < E_c$}\end{cases}
     $$
 
     !!! abstract "Parameters"
@@ -265,17 +285,14 @@ class Zedge(MultiplicativeComponent):
         * $z$ (`z`) $\left[\text{dimensionless}\right]$ : Redshift
     """
 
-    def __init__(self):
-        self.Ec = nnx.Param(1.0)
-        self.D = nnx.Param(1.0)
-        self.z = nnx.Param(0.0)
+    Ec: Param = param(1.0)
+    D: Param = param(1.0)
+    z: Param = param(0.0)
 
-    def factor(self, energy):
-        return jnp.where(
-            energy <= self.Ec,
-            1.0,
-            jnp.exp(-self.D * (energy * (1 + self.z) / self.Ec) ** 3),
-        )
+    def factor(self, energy, *, Ec, D, z):
+        # A safe ratio keeps the unused branch, and so the gradients, finite.
+        x = energy * (1 + z) / Ec
+        return jnp.where(x < 1.0, 1.0, jnp.exp(-D / jnp.maximum(x, 1.0) ** 3))
 
 
 class Tbpcf(MultiplicativeComponent):
@@ -295,24 +312,20 @@ class Tbpcf(MultiplicativeComponent):
 
     """
 
-    def __init__(self):
+    nh: Param = param(1.0)
+    f: Param = param(0.2)
+    _energy: np.ndarray = eqx.field(repr=False)
+    _sigma: np.ndarray = eqx.field(repr=False)
+
+    def __init__(self, *, nh=None, f=None, name=None):
         self._energy, self._sigma = _load_xsect("xsect_tbabs_wilm.fits")
-        self.nh = nnx.Param(1.0)
-        self.f = nnx.Param(0.2)
+        self.nh = nh
+        self.f = f
+        self.name = name
 
-    def factor(self, energy):
-        # Interpolate the shared Wilms table in log-log space.
-        sigma = jnp.exp(
-            jnp.interp(
-                jnp.log(energy),
-                jnp.log(self._energy),
-                jnp.log(self._sigma),
-                left="extrapolate",
-                right="extrapolate",
-            )
-        )
-
-        return self.f * jnp.exp(-self.nh * sigma) + (1.0 - self.f)
+    def factor(self, energy, *, nh, f):
+        sigma = _interp_loglog(jnp.log(energy), self._energy, self._sigma)
+        return f * jnp.exp(-nh * sigma) + (1.0 - f)
 
 
 class FDcut(MultiplicativeComponent):
@@ -328,9 +341,8 @@ class FDcut(MultiplicativeComponent):
         * $E_f$ (`Ef`) $\left[\text{keV}\right]$ : Folding energy
     """
 
-    def __init__(self):
-        self.Ec = nnx.Param(1.0)
-        self.Ef = nnx.Param(3.0)
+    Ec: Param = param(1.0)
+    Ef: Param = param(3.0)
 
-    def factor(self, energy):
-        return (1 + jnp.exp((energy - self.Ec) / self.Ef)) ** -1
+    def factor(self, energy, *, Ec, Ef):
+        return jsp.expit((Ec - energy) / Ef)

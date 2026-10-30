@@ -1,109 +1,51 @@
-# OGIP input validation
+# Reading OGIP files
 
-Input handling must preserve the calibration before any model, convolution or
-likelihood is evaluated. The public `Instrument.from_matrix`,
-`Observation.from_matrix` and OGIP file loaders use the same physical units:
-energies in keV, effective area in cm² and exposure in seconds. Plain arrays and
-legacy columns without units use those defaults. Explicit Astropy/FITS units are
-converted; incompatible units fail with the relevant field name.
+What the readers of `jaxspec.data` check and convert, so that a model is folded through
+the calibration as the files describe it.
 
-Counts must be nonnegative integer events. Count Quantities are converted to
-counts, while dimensionless extraction scales accept units such as percent.
-Grouped source and background counts remain exact int64 values; an overflowing
-sum is rejected. Background-subtracted spectra cannot use this likelihood.
-Supplied error estimates do not make raw event counts unsuitable for a Poisson
-fit. Under the
-[PHA header specification](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/node6.html),
-a `STAT_ERR` column without `POISSERR=True` specifies supplied errors. These
-files, and files declaring `POISSERR=False`, load with a warning that the Poisson
-likelihood ignores those error settings and uses the event counts. This supports
-raw counts with pipeline-generated errors, such as CIAO Gehrels estimates;
-fractional counts and background-subtracted spectra remain rejected.
+## Units
 
-Background groups are refined only when the source/background ratio differs
-between usable channels. Bad-quality channels do not introduce boundaries.
-This can increase the number of bins beyond the supplied grouping, potentially
-leaving fewer counts in each bin. A `UserWarning` reports the number of added
-groups and the old and new totals. The split preserves one source/background
-scaling ratio per likelihood bin instead of averaging unequal ratios; no warning
-is emitted when the supplied groups already satisfy this condition.
-Detector `AREASCAL` multiplies redistributed counts before grouping, including
-when pileup recomposes the response from its separate components.
+Energies are in keV, effective areas in cm², exposures in seconds. A column whose `TUNIT`
+keyword gives another unit (eV, m²) is converted; a column without unit is taken in the
+OGIP unit. A column in an incompatible unit is refused by name.
 
-PHA `QUALITY` and `GROUPING` columns take precedence over their header keywords.
-The zero-valued keywords supply defaults only when the corresponding column is
-absent, so stale header values cannot discard per-channel flags or grouping.
+## Responses
 
-The [OGIP response specification](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/docs/memos/cal_gen_92_002/cal_gen_92_002.html)
-defines `F_CHAN` as the first detector **label** in a contiguous group, `N_CHAN`
-as its length and `N_GRP` as the number of active groups. Consequently, a response
-group beginning at channel 12 with two entries maps to labels 12 and 13 even if
-the EBOUNDS rows are `[10, 12, 13]`. A group beginning at 10 with two entries is
-invalid for those EBOUNDS: label 11 is absent. The loader rejects it instead of
-clipping or shifting its weights. Actual EBOUNDS labels also allow older files
-without the later `TLMIN` convention to remain unambiguous.
+- `F_CHAN` numbers channels as the `CHANNEL` column of `EBOUNDS` does. Channels need not
+  start at 0 or 1, nor be contiguous, and `TLMIN` is not needed. A group spanning a
+  channel absent from `EBOUNDS` is refused rather than shifted.
+- A row reads its first `N_GRP` groups only: the padding of fixed-width columns is ignored
+  and a row with `N_GRP = 0` reads nothing. Scalar and variable-length columns read alike.
+  Zero elements are dropped; the matrix is kept as read, never renormalised.
+- A file with several `MATRIX` extensions is refused rather than read in part.
+- A complete response (RSP) includes the area: `HDUCLAS3 = 'FULL'`, or a `MATRIX` column
+  in units of area, converted to cm². `load_response` refuses an ARF on top of it, which
+  would count the area twice. A unitless, unclassified file is an RMF when an ARF is given
+  and an RSP otherwise.
+- `load_response` checks that the ARF has the energy bins of the RMF (to 1e-6 relative).
+- The energy bounds of the channels are read in channel order, which need not increase
+  with energy (gratings number channels by wavelength).
 
-Fixed and variable-length compressed rows, scalar one-entry columns and empty
-`N_GRP=0` rows are supported. Only active elements are interpreted; unused
-fixed-width padding does not enter the response. Multiple MATRIX extensions
-currently raise a clear unsupported-format error rather than discard all but
-the first. This is a current implementation limit, not a claim that such files
-violate OGIP.
+## Spectra
 
-The loader checks finite nonnegative active weights and areas, ordered photon-energy
-bins, unique integer channel labels and a positive scalar exposure. Zero area,
-zero lower energy edges and response columns whose sums differ from one remain
-valid. It does not renormalize a supplied RMF. Without an ARF, the caller selects
-the combined-RSP convention, which factors the supplied response into its area
-and redistribution. Explicit area-valued MATRIX units or `HDUCLAS3=FULL` reject
-an additional ARF because that would apply effective area twice. A unitless,
-unclassified legacy file still requires the caller to know whether an ARF is
-needed.
+- The `GROUPING` and `QUALITY` columns win over `= 0` keywords left behind by grouping
+  tools. `GROUPING = 0` on a channel makes a group of its own. Channels of bad quality
+  count neither in the data nor in the model.
+- Counts come from `COUNTS`, or from `RATE × EXPOSURE` when it is a whole number of
+  counts to the precision of the stored rate. A NET spectrum is rebuilt from its
+  background file, which it must name.
+- `STAT_ERR` without `POISSERR = T`, or `POISSERR = F` (errors computed by a pipeline, as
+  CIAO's Gehrels errors), are read with a warning: the likelihood is Poisson on the counts.
+- `BACKSCAL` and `AREASCAL` are read from the header or per channel. `AREASCAL`
+  multiplies the expected counts of the sources of an observation, after the instrument
+  (pile-up included) and before grouping. The ratio to a background is applied per
+  channel, so a group never averages different ratios.
+- The exposure must be a positive number of seconds.
+- The files a header names (`RESPFILE`, `ANCRFILE`, `BACKFILE`) are looked for next to
+  the spectrum, by their exact name or its `.gz`, never a backup sharing the prefix; an
+  absolute name is kept as is; `none` or a blank keyword names no file. A `BACKFILE`
+  naming the spectrum itself reads the background stored in it (Chandra Source Catalog).
 
-Nominal detector EBOUNDS are checked per channel and retain their original
-label order. They need not increase with energy: RGS wavelength channels have
-decreasing energy bounds. Sorting those rows by energy would misalign the PHA
-and response. The ascending/nonoverlap rule applies to the incident photon
-grid, not to the detector's labeling convention.
-
-Redistribution MATRIX columns with unrecognised FITS unit labels, such as `none`
-or `au`, or with count/photon units are read as unitless with a warning. Their
-weights are unchanged. Recognised incompatible units such as seconds, metres
-or keV remain errors. Unknown units and count/photon labels are also rejected
-on complete (`HDUCLAS3=FULL`) responses, where they leave the collecting-area
-scale ambiguous. Recognised area units are converted to cm².
-
-One documented legacy convention can be read without a warning. The
-[CXC source-catalog product documentation](https://cxc.cfa.harvard.edu/csc1/data_products/usage/)
-labels ACIS redistribution matrices `au`. An `au` MATRIX with the complete
-CHANDRA/ACIS, OGIP, RESPONSE/RSP_MATRIX/REDIST header context is interpreted as
-dimensionless and records the convention used. The values and source file stay
-unchanged. `DataRMF` retains
-`matrix_unit_original` and `compatibility_notes`; `Instrument.attrs` exposes
-`response_matrix_unit_original` and `response_matrix_compatibility_notes`,
-including the primary source URL. Other `au` contexts follow the warning/error
-rules above. This exception never makes the response an effective-area matrix
-or replaces its ARF.
-
-Adjacent calibration boundaries sometimes differ by storage roundoff, as in
-float32 NuSTAR ARF products. Validation accepts overlap up to one relative machine epsilon
-of the original input dtype, capped at 1% of either adjacent width. The values
-themselves are retained exactly. Larger overlap, reversed bins and nonfinite
-edges are rejected. Canonical float64 storage is constructed only after this
-native-precision check.
-
-Optional associated-file lookup still loads an existing named ARF, RMF or
-background file. Optionality affects only a missing-file error. Lookup accepts
-the exact name or its `.gz` counterpart; similarly prefixed backups are not
-substituted. Simulated observations inherit the instrument's actual channel
-labels. Observation configurations expose `e_min_channel` and `e_max_channel`
-on every raw `instrument_channel`, aligned to the grouping matrix columns.
-Rejected and excluded columns remain present with zero grouping weights, so
-detector-background integration can preserve gaps inside a grouped bin.
-
-Offline checks are in `test_ogip_units.py`, `test_ogip_rmf_groups.py`,
-`test_response_validation.py`, `test_detector_channels.py`,
-`test_ogip_paths.py`, `test_ogip_mock.py` and
-`test_obsconf_detector_energies.py`. They include independent folded-count
-calculations and deliberately malformed FITS fixtures. These tests can run
-without a local XSPEC installation or private observation files.
+The tests are in `tests/test_ogip.py`. The 0.4 tests of pull requests #285 and #296,
+written against `ObsConfiguration` and `Instrument.from_matrix`, are parked in
+`tests/_deferred/ogip_0.4/`.

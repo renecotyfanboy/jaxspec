@@ -1,14 +1,10 @@
 # Fitting
 
-::: jaxspec.fit.BayesianModel
-    options:
-      show_root_heading: true
-      show_root_full_path: false
-      show_root_toc_entry: true
-      heading_level: 3
+Every fitter is built the same way, from a forward model:
 
-::: jaxspec.fit.ForwardModel
+::: jaxspec.fit.Fitter
     options:
+      members: false
       show_root_heading: true
       show_root_full_path: false
       show_root_toc_entry: true
@@ -37,26 +33,11 @@
       show_root_toc_entry: true
       heading_level: 3
 
-## Prior helpers
+## Prior checks
 
-::: jaxspec.fit.TiedParameter
+::: jaxspec.plot.prior_predictive_coverage
     options:
       show_root_heading: true
       show_root_full_path: false
       show_root_toc_entry: true
       heading_level: 3
-
-::: jaxspec.fit.joint_prior_factory
-    options:
-      show_root_heading: true
-      show_root_full_path: false
-      show_root_toc_entry: true
-      heading_level: 3
-
-::: jaxspec.fit.dict_prior
-    options:
-      show_root_heading: true
-      show_root_full_path: false
-      show_root_toc_entry: true
-      heading_level: 3
-

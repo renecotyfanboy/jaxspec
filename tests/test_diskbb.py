@@ -1,11 +1,12 @@
 """Accuracy, normalization and differentiability tests for the multicolor disk models.
 
 ``Diskbb`` and ``Diskpbb`` are the two components whose ``norm`` deliberately
-departs from XSPEC's convention: it is the photon flux over ``_flux_band``. The
+departs from XSPEC's convention: it is the photon flux over ``flux_band``. The
 tests below split that into the two independent claims — the *shape* kernels
 reproduce the disk integral, and ``continuum`` divides that shape by its own
-band integral so ``norm`` really is the band flux. Formal agreement with XSPEC
-lives in ``xspec_utils.py``, which matches the norm through XSPEC's calcFlux.
+band integral so ``norm`` really is the band flux. Formal agreement with XSPEC,
+which matches the norm through XSPEC's calcFlux, is checked in
+``_deferred/test_diskbb_xspec.py``.
 
 Reference shape fluxes were computed with ``scipy.integrate.quad`` on the
 numerically stable form of the disk integral
@@ -17,18 +18,19 @@ with ``limit=400`` (relative accuracy well below 1e-9 over the tested band),
 for a unit disk normalization.
 """
 
+from functools import partial
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from xspec_utils import DISK_CASES, as_pytest_params
+from helpers import disk_band_photon_flux, disk_photon_flux
 
 from jaxspec.model._additive.disk import (
     DEFAULT_FLUX_BAND,
     STANDARD_RADIAL_EXPONENT,
-    _disk_band_photon_flux,
-    _disk_photon_flux,
     _exp_normalized,
     _usable_log_max,
 )
@@ -122,12 +124,19 @@ def _band_flux(model_cls, band, **params):
 
 
 def _disk_model(model_cls, tin=1.3, norm=3.7e-3, p=0.65, band=BAND):
+    """The model's ``continuum`` and ``derived_quantities``, bound to these values."""
     model = model_cls(flux_band=band)
-    model.Tin.set_value(jnp.asarray(tin))
-    model.norm.set_value(jnp.asarray(norm))
+    values = {"Tin": jnp.asarray(tin), "norm": jnp.asarray(norm)}
     if model_cls is Diskpbb:
-        model.p.set_value(jnp.asarray(p))
-    return model
+        values["p"] = jnp.asarray(p)
+    return SimpleNamespace(
+        continuum=partial(model.continuum, **values),
+        derived_quantities=partial(model.derived_quantities, **values),
+    )
+
+
+def _default_continuum(model, energy):
+    return model.continuum(energy, **{k: p.value for k, p in model.params().items()})
 
 
 # --- Shape kernels ---------------------------------------------------------------
@@ -136,7 +145,7 @@ def _disk_model(model_cls, tin=1.3, norm=3.7e-3, p=0.65, band=BAND):
 @pytest.mark.parametrize("tin,p", FLUX_REF)
 def test_disk_shape_accuracy(tin, p):
     """The kernels reproduce the independent references, table and quadrature alike."""
-    computed = np.array(_disk_photon_flux(jnp.asarray(E_REF), tin, p))
+    computed = np.array(disk_photon_flux(jnp.asarray(E_REF), tin, p))
 
     assert np.allclose(computed, np.array(FLUX_REF[(tin, p)]), rtol=1e-8)
 
@@ -150,8 +159,14 @@ def test_diskbb_uses_the_tabulated_kernel():
     """
     energy = jnp.geomspace(0.5, 10.0, 100)
 
-    diskbb = jax.jit(Diskbb().continuum).lower(energy).compile().as_text()
-    diskpbb = jax.jit(Diskpbb().continuum).lower(energy).compile().as_text()
+    def diskbb_fn(e, tin, norm):
+        return Diskbb().continuum(e, Tin=tin, norm=norm)
+
+    def diskpbb_fn(e, tin, p, norm):
+        return Diskpbb().continuum(e, Tin=tin, p=p, norm=norm)
+
+    diskbb = jax.jit(diskbb_fn).lower(energy, 1.0, 1e-4).compile().as_text()
+    diskpbb = jax.jit(diskpbb_fn).lower(energy, 1.0, 0.75, 1e-4).compile().as_text()
 
     assert " power(" not in diskbb
     assert " power(" in diskpbb
@@ -160,11 +175,8 @@ def test_diskbb_uses_the_tabulated_kernel():
 def test_diskbb_matches_diskpbb_at_standard_exponent():
     """Cross-validates the two kernels against each other on the physics they share."""
     energy = jnp.geomspace(0.2, 12.0, 100)
-    diskbb, diskpbb = Diskbb(), Diskpbb()
-    for model in (diskbb, diskpbb):
-        model.Tin.set_value(jnp.asarray(1.3))
-        model.norm.set_value(jnp.asarray(3.7e-3))
-    diskpbb.p.set_value(jnp.asarray(STANDARD_RADIAL_EXPONENT))
+    diskbb = _disk_model(Diskbb, band=DEFAULT_FLUX_BAND)
+    diskpbb = _disk_model(Diskpbb, p=STANDARD_RADIAL_EXPONENT, band=DEFAULT_FLUX_BAND)
 
     assert np.allclose(
         np.array(diskbb.continuum(energy)),
@@ -203,9 +215,7 @@ def test_continuum_is_shape_over_band_integral(model_cls):
     energy = jnp.geomspace(0.2, 12.0, 100)
     tin, flux_value = 1.3, 3.7e-3
 
-    model = model_cls(flux_band=BAND)
-    model.Tin.set_value(jnp.asarray(tin))
-    model.norm.set_value(jnp.asarray(flux_value))
+    model = _disk_model(model_cls, tin=tin, norm=flux_value, p=STANDARD_RADIAL_EXPONENT)
 
     # Match how each model reaches the kernels: ``Diskbb`` fixes the exponent at trace
     # time and is interpolated, ``Diskpbb`` traces ``p`` and is integrated. Passing the
@@ -213,8 +223,8 @@ def test_continuum_is_shape_over_band_integral(model_cls):
     exponent = STANDARD_RADIAL_EXPONENT
     if model_cls is Diskpbb:
         exponent = jnp.asarray(STANDARD_RADIAL_EXPONENT)
-    shape = _disk_photon_flux(energy, tin, exponent)
-    band_integral = _disk_band_photon_flux(tin, exponent, *BAND)
+    shape = disk_photon_flux(energy, tin, exponent)
+    band_integral = disk_band_photon_flux(tin, exponent, *BAND)
 
     assert np.allclose(
         np.array(model.continuum(energy)),
@@ -228,8 +238,8 @@ def test_flux_band_rescales_without_changing_shape(model_cls):
     """Changing the band rescales the continuum by a constant and nothing else."""
     energy = jnp.geomspace(0.5, 8.0, 60)
 
-    wide = np.array(model_cls(flux_band=(0.3, 12.0)).continuum(energy))
-    narrow = np.array(model_cls(flux_band=(2.0, 8.0)).continuum(energy))
+    wide = np.array(_default_continuum(model_cls(flux_band=(0.3, 12.0)), energy))
+    narrow = np.array(_default_continuum(model_cls(flux_band=(2.0, 8.0)), energy))
     ratio = wide / narrow
 
     assert np.allclose(ratio, ratio[0], rtol=1e-10)
@@ -238,8 +248,8 @@ def test_flux_band_rescales_without_changing_shape(model_cls):
 
 @pytest.mark.parametrize("model_cls", [Diskbb, Diskpbb])
 def test_flux_band_property_and_default(model_cls):
-    assert model_cls()._flux_band == DEFAULT_FLUX_BAND
-    assert model_cls(flux_band=BAND)._flux_band == BAND
+    assert model_cls().flux_band == DEFAULT_FLUX_BAND
+    assert model_cls(flux_band=BAND).flux_band == BAND
 
 
 @pytest.mark.parametrize(
@@ -258,7 +268,7 @@ def test_continuum_vanishes_at_non_positive_energy(model_cls):
     turns that placeholder back into the zero flux a non-positive energy must have."""
     energy = jnp.asarray([-1.0, 0.0, 1.0])
 
-    continuum = np.asarray(model_cls().continuum(energy))
+    continuum = np.asarray(_default_continuum(model_cls(), energy))
 
     assert continuum[0] == 0.0
     assert continuum[1] == 0.0
@@ -287,21 +297,21 @@ def test_band_integrals_broadcast():
     tin = jnp.linspace(0.8, 1.5, 400).reshape(4, 100)
     p = jnp.linspace(0.6, 0.9, 400).reshape(4, 100)
 
-    diskbb_flux = _disk_band_photon_flux(tin, STANDARD_RADIAL_EXPONENT, *BAND)
+    diskbb_flux = disk_band_photon_flux(tin, STANDARD_RADIAL_EXPONENT, *BAND)
     assert diskbb_flux.shape == (4, 100)
     assert bool(jnp.all(jnp.isfinite(diskbb_flux)))
 
-    diskpbb_flux = _disk_band_photon_flux(tin, p, *BAND)
+    diskpbb_flux = disk_band_photon_flux(tin, p, *BAND)
     assert diskpbb_flux.shape == (4, 100)
     assert bool(jnp.all(jnp.isfinite(diskpbb_flux)))
 
     # Mixed shapes: scalar Tin against a vector of p samples, consistent with
     # the scalar call one sample at a time.
     p_vec = jnp.linspace(0.55, 0.95, 7)
-    mixed = _disk_band_photon_flux(1.2, p_vec, *BAND)
+    mixed = disk_band_photon_flux(1.2, p_vec, *BAND)
     assert mixed.shape == (7,)
     assert np.allclose(
-        np.array(mixed[3]), np.array(_disk_band_photon_flux(1.2, p_vec[3], *BAND)), rtol=1e-12
+        np.array(mixed[3]), np.array(disk_band_photon_flux(1.2, p_vec[3], *BAND)), rtol=1e-12
     )
 
 
@@ -413,7 +423,7 @@ def test_disk_traces_under_jit_and_vmap(model_cls):
 def test_norm_xspec_is_norm_over_the_band_integral(model_cls):
     model = _disk_model(model_cls)
     p = STANDARD_RADIAL_EXPONENT if model_cls is Diskbb else 0.65
-    band_flux = _disk_band_photon_flux(1.3, p, *BAND)
+    band_flux = disk_band_photon_flux(1.3, p, *BAND)
 
     assert np.isclose(
         float(model.derived_quantities()["norm_xspec"]), 3.7e-3 / float(band_flux), rtol=1e-12
@@ -428,7 +438,7 @@ def test_continuum_is_norm_xspec_times_the_unit_disk_shape(model_cls):
     energy = jnp.geomspace(0.2, 12.0, 100)
     model = _disk_model(model_cls)
     p = STANDARD_RADIAL_EXPONENT if model_cls is Diskbb else 0.65
-    shape = _disk_photon_flux(energy, 1.3, p)
+    shape = disk_photon_flux(energy, 1.3, p)
 
     assert np.allclose(
         np.array(model.continuum(energy)),
@@ -470,41 +480,3 @@ def test_norm_xspec_is_zero_for_a_non_positive_temperature(model_cls):
     model = _disk_model(model_cls, tin=0.0)
 
     assert float(model.derived_quantities()["norm_xspec"]) == 0.0
-
-
-# --- XSPEC comparison (requires a HEASOFT install with PyXSPEC) -----------------
-# Run via `bash scripts/run_xspec_tests.sh`; skips cleanly without XSPEC.
-#
-# The harness maps XSPEC's norm through its own calcFlux over the band, comparing
-# the spectral shape and jaxspec's band-flux contract independently.
-
-
-@pytest.mark.xspec
-@pytest.mark.parametrize("case, pset", as_pytest_params(DISK_CASES))
-def test_disk_models_vs_xspec(case, pset):
-    pytest.importorskip("xspec")
-    from xspec_utils import assert_close_to_xspec
-
-    assert_close_to_xspec(case, pset)
-
-
-@pytest.mark.xspec
-@pytest.mark.parametrize("case, pset", as_pytest_params(DISK_CASES))
-def test_published_norm_xspec_recovers_the_xspec_normalization(case, pset):
-    """The harness sets ``norm`` to the band photon flux XSPEC reports for ``pset``,
-    so the published normalization must return the value XSPEC was given.
-
-    The tolerance covers XSPEC's diskbb approximation, ~0.36% off the exact integral.
-    """
-    pytest.importorskip("xspec")
-
-    model = case.jaxspec_factory()
-    params = case.jaxspec_params(pset)
-    component = next(iter(params)).split(".")[0]
-    for path, value in params.items():
-        getattr(model, path.split(".", 1)[1]).set_value(jnp.asarray(value))
-
-    published = float(model.derived_quantities()["norm_xspec"])
-    expected = pset[f"{case.xspec_expression}.norm"]
-
-    assert np.isclose(published, expected, rtol=5e-3 if component == "diskbb_1" else 2e-2)

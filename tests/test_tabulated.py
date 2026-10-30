@@ -1,11 +1,11 @@
 """OGIP table models (ATable / MTable / ETable).
 
-The fast tests validate the loader and the exact interpolation/redistribution
+These tests validate the loader and the exact interpolation/redistribution
 semantics against analytic expectations that were themselves verified live against
 XSPEC 12.15.1 (multilinear corner weights, METHOD=1 log weights, additional-spectra
-combination, redshift/escale energy scaling, LOELIMIT/HIELIMIT handling). The
-``xspec``-marked tests re-run the comparison against live PyXSPEC on the same
-synthesized files.
+combination, redshift/escale energy scaling, LOELIMIT/HIELIMIT handling). The live
+PyXSPEC comparison on the same synthesized files is in
+``_deferred/test_tabulated_xspec.py``.
 """
 
 import os
@@ -15,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from jaxspec.model._energy_bins import EnergyBins
 from jaxspec.model.tabulated import ATable, ETable, MTable
 
 REFLIONX = (
@@ -132,6 +133,19 @@ def one_param(**kwargs):
     )
 
 
+def _values(component, **given):
+    """Every parameter value of the component: the given ones, else the initial ones."""
+    return {name: p.value for name, p in component.params().items()} | given
+
+
+def flux_of(atable, e_low, e_high, **given):
+    return atable.integrated_continuum(e_low, e_high, **_values(atable, **given))
+
+
+def factor_of(mtable, e_low, e_high, **given):
+    return mtable._factor(EnergyBins(e_low, e_high), _values(mtable, **given))
+
+
 @pytest.fixture
 def unit_line_table(tmp_path):
     """One table bin [1, 2] keV holding an integrated flux of 1.0."""
@@ -141,18 +155,15 @@ def unit_line_table(tmp_path):
 class TestATable:
     def test_redistribution_is_integral_preserving(self, unit_line_table):
         atable = ATable(unit_line_table)
-        flux = atable.integrated_continuum(jnp.array([1.0, 1.5]), jnp.array([1.5, 2.0]))
+        flux = flux_of(atable, jnp.array([1.0, 1.5]), jnp.array([1.5, 2.0]))
         assert np.allclose(flux, [0.5, 0.5])
-        flux = atable.integrated_continuum(jnp.array([0.5, 5.0]), jnp.array([1.5, 6.0]))
+        flux = flux_of(atable, jnp.array([0.5, 5.0]), jnp.array([1.5, 6.0]))
         assert np.allclose(flux, [0.5, 0.0])
-        assert np.isclose(
-            float(atable.integrated_continuum(jnp.array([0.0]), jnp.array([10.0]))[0]), 1.0
-        )
+        assert np.isclose(float(flux_of(atable, jnp.array([0.0]), jnp.array([10.0]))[0]), 1.0)
 
     def test_norm_scales_flux(self, unit_line_table):
         atable = ATable(unit_line_table)
-        atable.norm.set_value(jnp.asarray(3.0))
-        flux = atable.integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))
+        flux = flux_of(atable, jnp.array([1.0]), jnp.array([2.0]), norm=3.0)
         assert np.isclose(float(flux[0]), 3.0)
 
     def test_multilinear_interpolation_mixed_methods(self, tmp_path):
@@ -172,16 +183,12 @@ class TestATable:
             spectra=[[corners[(i, j)]] for i in range(2) for j in range(2)],
         )
         atable = ATable(path)
-        atable.a.set_value(jnp.asarray(1.5))
-        atable.b.set_value(jnp.asarray(float(np.sqrt(10.0))))
-        flux = atable.integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))
+        flux = flux_of(atable, jnp.array([1.0]), jnp.array([2.0]), a=1.5, b=float(np.sqrt(10.0)))
         assert np.isclose(float(flux[0]), np.mean(list(corners.values())), rtol=1e-6)
         # Asymmetric weights pin the C-order (last param fastest) SPECTRA convention:
         # a transposed corner assignment passes the midpoint case above but not this.
         w_a, w_b = 0.25, 0.75
-        atable.a.set_value(jnp.asarray(1.0 + w_a))
-        atable.b.set_value(jnp.asarray(float(10.0**w_b)))
-        flux = atable.integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))
+        flux = flux_of(atable, jnp.array([1.0]), jnp.array([2.0]), a=1.0 + w_a, b=10.0**w_b)
         expected = sum(
             corners[(i, j)] * (w_a if i else 1 - w_a) * (w_b if j else 1 - w_b)
             for i in range(2)
@@ -202,8 +209,7 @@ class TestATable:
             spectra=[[2.0], [4.0]],
         )
         atable = ATable(path)
-        atable.p.set_value(jnp.asarray(1.5))
-        flux = atable.integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))
+        flux = flux_of(atable, jnp.array([1.0]), jnp.array([2.0]), p=1.5)
         assert np.isclose(float(flux[0]), 3.0, rtol=1e-6)
 
     def test_redshift_and_escale_compose(self, tmp_path):
@@ -218,9 +224,7 @@ class TestATable:
             escale=True,
         )
         atable = ATable(path)
-        atable.z.set_value(jnp.asarray(0.5))
-        atable.escale.set_value(jnp.asarray(2.0))
-        flux = atable.integrated_continuum(jnp.array([4 / 3, 0.5]), jnp.array([8 / 3, 1.0]))
+        flux = flux_of(atable, jnp.array([4 / 3, 0.5]), jnp.array([8 / 3, 1.0]), z=0.5, escale=2.0)
         assert np.allclose(flux, [1 / 1.5, 0.0], rtol=1e-6)
 
     def test_additional_parameters_combine_linearly(self, tmp_path):
@@ -235,22 +239,19 @@ class TestATable:
         )
         atable = ATable(path)
         for q, expected in [(0.0, 1.0), (1.0, 1.5), (2.0, 2.0), (4.0, 3.0)]:
-            atable.q.set_value(jnp.asarray(q))
-            flux = atable.integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))
+            flux = flux_of(atable, jnp.array([1.0]), jnp.array([2.0]), q=q)
             assert np.isclose(float(flux[0]), expected, rtol=1e-6)
 
     def test_redshift_shifts_and_time_dilates(self, tmp_path):
         path = one_param(path=tmp_path / "z.fits", energ_lo=[1.0], energ_hi=[2.0], redshift=True)
         atable = ATable(path)
-        atable.z.set_value(jnp.asarray(1.0))
-        flux = atable.integrated_continuum(jnp.array([0.5, 1.0]), jnp.array([1.0, 2.0]))
+        flux = flux_of(atable, jnp.array([0.5, 1.0]), jnp.array([1.0, 2.0]), z=1.0)
         assert np.allclose(flux, [0.5, 0.0])
 
     def test_escale_stretches_energies_without_flux_factor(self, tmp_path):
         path = one_param(path=tmp_path / "esc.fits", energ_lo=[1.0], energ_hi=[2.0], escale=True)
         atable = ATable(path)
-        atable.escale.set_value(jnp.asarray(2.0))
-        flux = atable.integrated_continuum(jnp.array([2.0, 1.0]), jnp.array([4.0, 2.0]))
+        flux = flux_of(atable, jnp.array([2.0, 1.0]), jnp.array([4.0, 2.0]), escale=2.0)
         assert np.allclose(flux, [1.0, 0.0])
 
     def test_out_of_grid_parameters_clip_to_edge(self, tmp_path):
@@ -263,10 +264,8 @@ class TestATable:
         )
         atable = ATable(path)
         e_low, e_high = jnp.array([1.0]), jnp.array([2.0])
-        atable.p.set_value(jnp.asarray(50.0))
-        clipped = atable.integrated_continuum(e_low, e_high)
-        atable.p.set_value(jnp.asarray(2.0))
-        edge = atable.integrated_continuum(e_low, e_high)
+        clipped = flux_of(atable, e_low, e_high, p=50.0)
+        edge = flux_of(atable, e_low, e_high, p=2.0)
         assert np.allclose(clipped, edge)
         gradient = jax.grad(
             lambda p: ATable(path)
@@ -289,19 +288,19 @@ class TestMTable:
             hielimit=0.75,
         )
         mtable = MTable(path)
-        factor = mtable._factor(jnp.array([1.5, 0.1, 5.0]), jnp.array([2.5, 0.5, 6.0]))
+        factor = factor_of(mtable, jnp.array([1.5, 0.1, 5.0]), jnp.array([2.5, 0.5, 6.0]))
         assert np.allclose(factor, [4.0, 0.25, 0.75])
 
     def test_out_of_range_defaults_to_one(self, tmp_path):
         path = one_param(path=tmp_path / "mt1.fits", energ_lo=[1.0], energ_hi=[2.0], additive=False)
         mtable = MTable(path)
-        factor = mtable._factor(jnp.array([5.0, 0.1]), jnp.array([6.0, 0.5]))
+        factor = factor_of(mtable, jnp.array([5.0, 0.1]), jnp.array([6.0, 0.5]))
         assert np.allclose(factor, [1.0, 1.0])
 
     def test_collapsed_bins_are_killed(self, tmp_path):
         path = one_param(path=tmp_path / "mt2.fits", energ_lo=[1.0], energ_hi=[2.0], additive=False)
         mtable = MTable(path)
-        factor = mtable._factor(jnp.array([1.5, 1e-6]), jnp.array([1.6, 1e-6]))
+        factor = factor_of(mtable, jnp.array([1.5, 1e-6]), jnp.array([1.6, 1e-6]))
         assert factor[1] == 0.0
 
     def test_pointwise_factor_matches_table_bins(self, tmp_path):
@@ -314,7 +313,7 @@ class TestMTable:
             additive=False,
         )
         mtable = MTable(path)
-        factor = mtable.factor(jnp.array([1.5, 2.5, 0.5, 5.0]))
+        factor = mtable.factor(jnp.array([1.5, 2.5, 0.5, 5.0]), **_values(mtable))
         assert np.allclose(factor, [3.0, 5.0, 1.0, 1.0])
 
     def test_redshift_shifts_without_flux_factor(self, tmp_path):
@@ -328,8 +327,7 @@ class TestMTable:
             redshift=True,
         )
         mtable = MTable(path)
-        mtable.z.set_value(jnp.asarray(1.0))
-        factor = mtable._factor(jnp.array([0.5, 1.5]), jnp.array([1.0, 2.0]))
+        factor = factor_of(mtable, jnp.array([0.5, 1.5]), jnp.array([1.0, 2.0]), z=1.0)
         assert np.allclose(factor, [3.0, 1.0])
 
     def test_escale_shifts_factor_pattern(self, tmp_path):
@@ -342,8 +340,7 @@ class TestMTable:
             escale=True,
         )
         mtable = MTable(path)
-        mtable.escale.set_value(jnp.asarray(2.0))
-        factor = mtable._factor(jnp.array([2.0, 0.5]), jnp.array([4.0, 1.0]))
+        factor = factor_of(mtable, jnp.array([2.0, 0.5]), jnp.array([4.0, 1.0]), escale=2.0)
         assert np.allclose(factor, [3.0, 1.0])
 
 
@@ -357,7 +354,7 @@ class TestETable:
             loelimit=2.0,
         )
         etable = ETable(path)
-        factor = etable._factor(jnp.array([1.0, 0.1]), jnp.array([2.0, 0.5]))
+        factor = factor_of(etable, jnp.array([1.0, 0.1]), jnp.array([2.0, 0.5]))
         # LOELIMIT is a final factor, never exponentiated.
         assert np.allclose(factor, [np.exp(-1.0), 2.0])
 
@@ -373,7 +370,7 @@ class TestETable:
             additive=False,
         )
         etable = ETable(path)
-        factor = etable._factor(jnp.array([1.5]), jnp.array([2.5]))
+        factor = factor_of(etable, jnp.array([1.5]), jnp.array([2.5]))
         assert np.isclose(float(factor[0]), np.exp(-2.0), rtol=1e-6)
 
     def test_additional_parameters_combine_before_exponential(self, tmp_path):
@@ -388,8 +385,7 @@ class TestETable:
             additive=False,
         )
         etable = ETable(path)
-        etable.q.set_value(jnp.asarray(2.0))
-        factor = etable._factor(jnp.array([1.0]), jnp.array([2.0]))
+        factor = factor_of(etable, jnp.array([1.0]), jnp.array([2.0]), q=2.0)
         assert np.isclose(float(factor[0]), np.exp(-2.0), rtol=1e-6)
 
 
@@ -432,12 +428,12 @@ class TestLoader:
         assert list(atable.table_parameters) == ["Fe_solar", "log_T", "lambda_", "norm_2"]
         assert atable.table_parameters["Fe_solar"] == "Fe/solar"
         # The added norm parameter must survive the collision untouched.
-        assert float(atable.norm) == 1.0
+        assert atable.norm.value == 1.0
 
     def test_parameter_names_cannot_shadow_component_api(self, tmp_path):
         # A FITS parameter named like a component attribute ('type', 'continuum',
-        # 'factor', ...) must be renamed, or setattr would shadow the class API and
-        # crash evaluation (or silently mistype the graph node).
+        # 'factor', ...) is renamed, as one named norm/z/escale is: parameter names
+        # never collide with the component's attributes, which keep working.
         path = write_table(
             tmp_path / "shadow.fits",
             param_specs=[
@@ -469,7 +465,46 @@ class TestLoader:
         )
         mtable = MTable(mpath)
         assert callable(mtable.factor)
-        assert np.isclose(float(mtable.factor(jnp.array([1.5]))[0]), 3.0)
+        assert np.isclose(float(mtable.factor(jnp.array([1.5]), **_values(mtable))[0]), 3.0)
+
+    @pytest.mark.parametrize("raw", ["self", "energy", "e_low", "e_high", "path", "energy_band"])
+    def test_atable_parameter_names_avoid_argument_names(self, tmp_path, raw):
+        # Parameter values reach the constructor and the hooks (cumulative_continuum,
+        # integrated_continuum, derived_quantities) as keyword arguments, so a FITS
+        # parameter named like one of their arguments is renamed like any other collision.
+        path = write_table(
+            tmp_path / "hook.fits",
+            param_specs=[{"name": raw, "method": 0, "values": [1.0, 2.0], "initial": 1.0}],
+            energ_lo=[1.0],
+            energ_hi=[2.0],
+            spectra=[[1.0], [3.0]],
+        )
+        atable = ATable(path, **{f"{raw}_2": 1.5})
+        assert atable.table_parameters == {f"{raw}_2": raw}
+        e_low, e_high = jnp.array([1.0]), jnp.array([2.0])
+        flux = atable.photon_flux(
+            e_low, e_high, params={f"atable_1.{raw}_2": 1.5, "atable_1.norm": 1.0}
+        )
+        assert np.isclose(float(flux[0]), 2.0)
+        assert np.isclose(float(flux_of(atable, e_low, e_high)[0]), 2.0)
+        assert atable.derived_quantities(**_values(atable)) == {}
+
+    @pytest.mark.parametrize("raw", ["self", "energy", "path", "energy_band"])
+    def test_mtable_parameter_names_avoid_argument_names(self, tmp_path, raw):
+        path = write_table(
+            tmp_path / "hook_m.fits",
+            param_specs=[{"name": raw, "method": 0, "values": [1.0, 2.0], "initial": 1.0}],
+            energ_lo=[1.0],
+            energ_hi=[2.0],
+            spectra=[[1.0], [3.0]],
+            additive=False,
+        )
+        mtable = MTable(path, **{f"{raw}_2": 1.5})
+        assert mtable.table_parameters == {f"{raw}_2": raw}
+        values = _values(mtable)
+        assert np.isclose(float(mtable.factor(jnp.array([1.5]), **values)[0]), 2.0)
+        assert np.isclose(float(factor_of(mtable, jnp.array([1.0]), jnp.array([2.0]))[0]), 2.0)
+        assert mtable.derived_quantities(**values) == {}
 
     @pytest.mark.parametrize(
         ("corrupt", "match"),
@@ -534,10 +569,10 @@ class TestLoader:
         # in a live session must not serve the stale table.
         path = tmp_path / "regen.fits"
         one_param(path=path, energ_lo=[1.0], energ_hi=[2.0], spectra=[[1.0], [1.0]])
-        first = float(ATable(path).integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))[0])
+        first = float(flux_of(ATable(path), jnp.array([1.0]), jnp.array([2.0]))[0])
         os.utime(path)  # guard against sub-resolution mtime on fast filesystems
         one_param(path=path, energ_lo=[1.0], energ_hi=[2.0], spectra=[[5.0], [5.0]])
-        second = float(ATable(path).integrated_continuum(jnp.array([1.0]), jnp.array([2.0]))[0])
+        second = float(flux_of(ATable(path), jnp.array([1.0]), jnp.array([2.0]))[0])
         assert first == 1.0 and second == 5.0
 
     def test_energy_band_restriction_matches_full_table(self, tmp_path):
@@ -553,27 +588,113 @@ class TestLoader:
         )
         e_low = jnp.geomspace(0.5, 10.0, 40)[:-1]
         e_high = jnp.geomspace(0.5, 10.0, 40)[1:]
-        full = ATable(path).integrated_continuum(e_low, e_high)
-        cropped = ATable(path, energy_band=(0.4, 12.0)).integrated_continuum(e_low, e_high)
+        full = flux_of(ATable(path), e_low, e_high)
+        cropped = flux_of(ATable(path, energy_band=(0.4, 12.0)), e_low, e_high)
         assert np.allclose(full, cropped, rtol=1e-6)
-        assert ATable(path, energy_band=(0.4, 12.0))._table.e_edges.size < edges.size
+        assert ATable(path, energy_band=(0.4, 12.0)).e_edges.size < edges.size
+
+    @pytest.mark.parametrize("cls", [ATable, MTable, ETable])
+    def test_energy_band_must_cover_the_response_grid(self, tmp_path, observations, cls):
+        # The response grid (0.05-16 keV for PN) is wider than the fit band: a table
+        # cropped to the fit band would leave the bins below 0.5 keV unabsorbed (MTable,
+        # ETable) or empty (ATable), and the RMF folds them into the fit channels.
+        from jaxspec.forward import Model
+        from jaxspec.model.additive import Powerlaw
+
+        edges = np.geomspace(0.01, 50.0, 201)
+        path = one_param(
+            path=tmp_path / "wide.fits",
+            energ_lo=edges[:-1],
+            energ_hi=edges[1:],
+            spectra=[np.full(200, 0.5)] * 2,
+            additive=cls is ATable,
+        )
+
+        def forward(energy_band):
+            table = cls(path, energy_band=energy_band)
+            src = table if cls is ATable else table * Powerlaw()
+            model = Model()
+            model.add(observations[0], src.named("src"))
+            return model.forward()
+
+        with pytest.raises(ValueError, match="energy_band"):
+            forward((0.5, 8.0))
+        np.testing.assert_allclose(
+            np.asarray(forward((0.01, 20.0))["PN"]), np.asarray(forward(None)["PN"]), rtol=1e-10
+        )
+
+    @pytest.mark.parametrize("cls", [ATable, ETable])
+    @pytest.mark.parametrize("method", ["photon_flux", "energy_flux"])
+    def test_a_cropped_table_raises_in_the_flux_methods(self, tmp_path, cls, method):
+        from jaxspec.model.additive import Powerlaw
+
+        edges = np.geomspace(0.01, 50.0, 201)
+        path = one_param(
+            path=tmp_path / "wide.fits",
+            energ_lo=edges[:-1],
+            energ_hi=edges[1:],
+            spectra=[np.full(200, 0.5)] * 2,
+            additive=cls is ATable,
+        )
+        table = cls(path, energy_band=(0.5, 8.0))
+        src = table.named("src") if cls is ATable else (table * Powerlaw()).named("src")
+        grid = np.geomspace(0.05, 16.0, 100)
+        flux = getattr(src, method)
+
+        with pytest.raises(ValueError, match="energy_band"):
+            flux(grid[:-1], grid[1:])
+        # Traced bounds cannot be checked, and are evaluated as given.
+        inside = np.geomspace(1.0, 5.0, 10)
+        np.testing.assert_allclose(
+            jax.jit(flux)(inside[:-1], inside[1:]), flux(inside[:-1], inside[1:]), rtol=1e-12
+        )
+
+    def test_a_table_narrower_than_the_grid_is_used_as_is(self, tmp_path, observations):
+        # The file itself does not reach the grid's ends: nothing was cropped away, the
+        # out-of-range factor applies as documented.
+        from jaxspec.forward import Model
+        from jaxspec.model.additive import Powerlaw
+
+        path = one_param(
+            path=tmp_path / "narrow.fits", energ_lo=[1.0], energ_hi=[2.0], additive=False
+        )
+        model = Model()
+        model.add(observations[0], (MTable(path, energy_band=(0.5, 8.0)) * Powerlaw()).named("src"))
+        assert np.all(np.isfinite(model.forward()["PN"]))
+
+    @pytest.mark.parametrize("keyword", ["z", "escale"])
+    def test_z_and_escale_need_their_keyword_in_the_file(self, unit_line_table, keyword):
+        with pytest.raises(TypeError, match=keyword):
+            ATable(unit_line_table, **{keyword: 1.0})
 
     def test_instances_share_table_arrays(self, unit_line_table):
         first, second = ATable(unit_line_table), ATable(unit_line_table)
-        assert first._table is second._table
+        assert first.table is second.table
+        assert first.spectra is second.spectra
 
 
 class TestIntegration:
-    def test_nnx_clone_shares_table(self, unit_line_table):
-        from flax import nnx
-
+    def test_parameters_and_leaves(self, unit_line_table):
         atable = ATable(unit_line_table)
-        clone = nnx.clone(atable)
-        assert clone._table is atable._table
-        params = nnx.split(atable, nnx.Param, ...)[1]
-        assert {path[0] for path, _ in nnx.to_flat_state(params)} == {"p", "norm"}
+        assert list(atable.params()) == ["p", "norm"]
+        # The tabulated arrays are the array leaves; parameters never are.
+        assert {id(leaf) for leaf in jax.tree.leaves(atable)} == {
+            id(atable.spectra),
+            id(atable.e_edges),
+        }
 
-    def test_composition_and_flux_func(self, tmp_path, unit_line_table):
+    def test_z_and_escale_are_not_leaves(self, tmp_path):
+        path = one_param(
+            path=tmp_path / "zesc.fits", energ_lo=[1.0], energ_hi=[2.0], redshift=True, escale=True
+        )
+        atable = ATable(path)
+        assert set(atable.params()) == {"p", "norm", "escale", "z"}
+        assert {id(leaf) for leaf in jax.tree.leaves(atable)} == {
+            id(atable.spectra),
+            id(atable.e_edges),
+        }
+
+    def test_composition_in_a_spectral_model(self, tmp_path, unit_line_table):
         from jaxspec.model.multiplicative import Tbabs
 
         mtable_path = one_param(
@@ -619,26 +740,6 @@ class TestIntegration:
 
         totals = jax.vmap(total)(jnp.array([1.0, 1.5, 2.0]))
         assert np.allclose(totals, [1.0, 2.0, 3.0], rtol=1e-6)
-
-    def test_fakeit_smoke(self, obsconfs, tmp_path):
-        from jaxspec.data.util import fakeit_for_multiple_parameters
-
-        edges = np.geomspace(0.1, 50.0, 201)
-        path = write_table(
-            tmp_path / "fakeit.fits",
-            param_specs=[{"name": "slope", "method": 0, "values": [1.0, 3.0], "initial": 2.0}],
-            energ_lo=edges[:-1],
-            energ_hi=edges[1:],
-            spectra=[np.diff(edges) * edges[:-1] ** -s for s in (1.0, 3.0)],
-        )
-        obsconf = obsconfs[0]
-        parameters = {
-            "atable_1.slope": jnp.linspace(1.2, 2.8, 4),
-            "atable_1.norm": jnp.full(4, 1.0),
-        }
-        spectra = fakeit_for_multiple_parameters(obsconf, ATable(path), parameters)
-        assert spectra.shape[0] == 4
-        assert np.all(np.isfinite(spectra))
 
 
 def test_user_built_power_law_grid_reproduces_analytic_integral(tmp_path):
@@ -698,172 +799,3 @@ def test_reflionx_real_table():
         ).sum()
     )(300.0)
     assert np.isfinite(gradient)
-
-
-# --- Live XSPEC comparisons (run via `bash scripts/run_xspec_tests.sh`) -------------
-
-
-def _xspec_table_flux(expression, values, e_min, e_max, n_bins):
-    import xspec
-
-    xspec.AllModels.clear()
-    xspec.AllModels.setEnergies(f"{e_min} {e_max} {n_bins} log")
-    model = xspec.Model(expression)
-    model.setPars(*values)
-    return np.asarray(model.values(0), dtype=np.float64)
-
-
-@pytest.mark.xspec
-def test_atable_vs_live_xspec(tmp_path):
-    pytest.importorskip("xspec")
-    edges = np.geomspace(0.1, 30.0, 201)
-    grid_a, grid_b = [1.0, 1.5, 2.0], [1.0, 10.0, 100.0]
-    spectra = [np.diff(edges) * edges[:-1] ** (-a) * np.log10(b) for a in grid_a for b in grid_b]
-    path = write_table(
-        tmp_path / "cmp_atable.fits",
-        param_specs=[
-            {"name": "alpha", "method": 0, "values": grid_a, "initial": 1.0},
-            {"name": "xi", "method": 1, "values": grid_b, "initial": 10.0},
-        ],
-        energ_lo=edges[:-1],
-        energ_hi=edges[1:],
-        spectra=spectra,
-        redshift=True,
-    )
-    e_low = jnp.asarray(np.geomspace(0.5, 9.0, 121)[:-1])
-    e_high = jnp.asarray(np.geomspace(0.5, 9.0, 121)[1:])
-    for alpha, xi, z in [(1.3, 4.0, 0.0), (1.9, 55.0, 0.12)]:
-        reference = _xspec_table_flux(f"atable{{{path}}}", [alpha, xi, z, 1.0], 0.5, 9.0, 120)
-        flux = np.asarray(
-            ATable(path).photon_flux(
-                e_low,
-                e_high,
-                params={
-                    "atable_1.alpha": alpha,
-                    "atable_1.xi": xi,
-                    "atable_1.z": z,
-                    "atable_1.norm": 1.0,
-                },
-            )
-        )
-        mask = reference > reference.max() * 1e-6
-        assert np.median(np.abs(flux[mask] / reference[mask] - 1)) < 1e-4
-
-
-@pytest.mark.xspec
-def test_mtable_vs_live_xspec(tmp_path):
-    pytest.importorskip("xspec")
-    edges = np.geomspace(0.1, 30.0, 201)
-    factors = [np.exp(-t / edges[:-1]) for t in (0.1, 1.0, 5.0)]
-    path = write_table(
-        tmp_path / "cmp_mtable.fits",
-        param_specs=[{"name": "tau", "method": 0, "values": [0.1, 1.0, 5.0], "initial": 1.0}],
-        energ_lo=edges[:-1],
-        energ_hi=edges[1:],
-        spectra=factors,
-        additive=False,
-    )
-    # Probe the factor with a flat frozen powerlaw, like tests/xspec_utils.py does.
-    reference = _xspec_table_flux(f"mtable{{{path}}}*powerlaw", [0.7, 0.0, 1.0], 0.5, 9.0, 120)
-    e_low = jnp.asarray(np.geomspace(0.5, 9.0, 121)[:-1])
-    e_high = jnp.asarray(np.geomspace(0.5, 9.0, 121)[1:])
-    from jaxspec.model.additive import Powerlaw
-
-    flux = np.asarray(
-        (MTable(path) * Powerlaw()).photon_flux(
-            e_low,
-            e_high,
-            params={"mtable_1.tau": 0.7, "powerlaw_1.alpha": 0.0, "powerlaw_1.norm": 1.0},
-        )
-    )
-    mask = reference > reference.max() * 1e-6
-    assert np.median(np.abs(flux[mask] / reference[mask] - 1)) < 1e-3
-
-
-@pytest.mark.xspec
-def test_etable_vs_live_xspec(tmp_path):
-    pytest.importorskip("xspec")
-    edges = np.geomspace(0.1, 30.0, 201)
-    depths = [t / edges[:-1] for t in (0.1, 1.0, 5.0)]
-    path = write_table(
-        tmp_path / "cmp_etable.fits",
-        param_specs=[{"name": "tau", "method": 0, "values": [0.1, 1.0, 5.0], "initial": 1.0}],
-        energ_lo=edges[:-1],
-        energ_hi=edges[1:],
-        spectra=depths,
-        additive=False,
-    )
-    reference = _xspec_table_flux(f"etable{{{path}}}*powerlaw", [0.7, 0.0, 1.0], 0.5, 9.0, 120)
-    e_low = jnp.asarray(np.geomspace(0.5, 9.0, 121)[:-1])
-    e_high = jnp.asarray(np.geomspace(0.5, 9.0, 121)[1:])
-    from jaxspec.model.additive import Powerlaw
-
-    flux = np.asarray(
-        (ETable(path) * Powerlaw()).photon_flux(
-            e_low,
-            e_high,
-            params={"etable_1.tau": 0.7, "powerlaw_1.alpha": 0.0, "powerlaw_1.norm": 1.0},
-        )
-    )
-    mask = reference > reference.max() * 1e-6
-    assert np.median(np.abs(flux[mask] / reference[mask] - 1)) < 1e-3
-
-
-@pytest.mark.xspec
-def test_redshift_escale_composition_vs_live_xspec(tmp_path):
-    pytest.importorskip("xspec")
-    edges = np.geomspace(0.1, 30.0, 201)
-    path = write_table(
-        tmp_path / "cmp_zesc.fits",
-        param_specs=[{"name": "slope", "method": 0, "values": [1.0, 3.0], "initial": 2.0}],
-        energ_lo=edges[:-1],
-        energ_hi=edges[1:],
-        spectra=[np.diff(edges) * edges[:-1] ** -s for s in (1.0, 3.0)],
-        redshift=True,
-        escale=True,
-    )
-    # Parameter order in the file: slope, Escale, z, norm.
-    reference = _xspec_table_flux(f"atable{{{path}}}", [1.8, 2.0, 0.5, 1.0], 0.5, 9.0, 120)
-    e_low = jnp.asarray(np.geomspace(0.5, 9.0, 121)[:-1])
-    e_high = jnp.asarray(np.geomspace(0.5, 9.0, 121)[1:])
-    flux = np.asarray(
-        ATable(path).photon_flux(
-            e_low,
-            e_high,
-            params={
-                "atable_1.slope": 1.8,
-                "atable_1.escale": 2.0,
-                "atable_1.z": 0.5,
-                "atable_1.norm": 1.0,
-            },
-        )
-    )
-    mask = reference > reference.max() * 1e-6
-    assert np.median(np.abs(flux[mask] / reference[mask] - 1)) < 1e-4
-
-
-@pytest.mark.xspec
-@pytest.mark.skipif(not os.path.exists(REFLIONX), reason="local HEASOFT reflionx.mod not found")
-def test_reflionx_vs_live_xspec():
-    pytest.importorskip("xspec")
-    e_low = jnp.asarray(np.geomspace(1.0, 9.0, 121)[:-1])
-    e_high = jnp.asarray(np.geomspace(1.0, 9.0, 121)[1:])
-    for fe, gamma, xi in [(1.0, 2.0, 300.0), (2.5, 1.7, 40.0)]:
-        reference = _xspec_table_flux(
-            f"atable{{{REFLIONX}}}", [fe, gamma, xi, 0.0, 1.0], 1.0, 9.0, 120
-        )
-        flux = np.asarray(
-            ATable(REFLIONX).photon_flux(
-                e_low,
-                e_high,
-                params={
-                    "atable_1.Fe_solar": fe,
-                    "atable_1.Gamma": gamma,
-                    "atable_1.Xi": xi,
-                    "atable_1.z": 0.0,
-                    "atable_1.norm": 1.0,
-                },
-            )
-        )
-        mask = reference > reference.max() * 1e-6
-        assert np.median(np.abs(flux[mask] / reference[mask] - 1)) < 1e-3

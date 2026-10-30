@@ -9,13 +9,15 @@ from jax import random
 from numpyro.infer import SVI, Predictive, Trace_ELBO
 from numpyro.infer.autoguide import AutoMultivariateNormal
 
-from ._base import BayesianModelFitter
+from ._base import Fitter
 
 if TYPE_CHECKING:
-    from ...analysis.results import FitResult
+    from ...result import FitResult
 
 
-class VIFitter(BayesianModelFitter):
+class VIFitter(Fitter):
+    """Fit a forward model by stochastic variational inference (numpyro's SVI)."""
+
     def fit(
         self,
         rng_key: int = 0,
@@ -24,7 +26,6 @@ class VIFitter(BayesianModelFitter):
         loss: numpyro.infer.elbo.ELBO | None = None,
         num_samples: int = 1000,
         guide: numpyro.infer.autoguide.AutoGuide | None = None,
-        use_transformed_model: bool = True,
         plot_diagnostics: bool = False,
         svi_kwargs: dict | None = None,
     ) -> FitResult:
@@ -32,36 +33,29 @@ class VIFitter(BayesianModelFitter):
         Fit the model to the data using a variational inference approach from numpyro.
 
         Parameters:
-            rng_key: the random key used to initialize the sampler.
+            rng_key: the seed of the optimisation and of the posterior draws.
             num_steps: the number of steps for VI.
             optimizer: the optimizer to use. Defaults to `Adam(step_size=0.0005)`.
-            num_samples: the number of samples to draw.
             loss: the loss function to use. Defaults to `Trace_ELBO()`.
+            num_samples: the number of samples to draw from the fitted guide.
             guide: the guide to use. Defaults to an `AutoMultivariateNormal` guide.
-            use_transformed_model: whether to use the transformed model to build the InferenceData.
             plot_diagnostics: plot the loss during VI.
             svi_kwargs: additional arguments to pass to the SVI runner. See [`SVI.run`][numpyro.infer.svi.SVI.run] for more details.
 
         Returns:
-            A [`FitResult`][jaxspec.analysis.results.FitResult] instance containing the results of the fit.
+            A [`FitResult`][jaxspec.result.FitResult] instance containing the results of the fit.
         """
-
-        svi_kwargs: dict = svi_kwargs or {}
         optimizer = numpyro.optim.Adam(step_size=0.0005) if optimizer is None else optimizer
         loss = Trace_ELBO() if loss is None else loss
+        guide = AutoMultivariateNormal(self.numpyro_model) if guide is None else guide
+        arrays = self.model.arrays
 
-        numpyro_model = (
-            self.transformed_numpyro_model if use_transformed_model else self.numpyro_model
-        )
-
-        if guide is None:
-            guide = AutoMultivariateNormal(numpyro_model)
-
-        svi = SVI(numpyro_model, guide, optimizer, loss=loss)
-
+        svi = SVI(self.numpyro_model, guide, optimizer, loss=loss)
         keys = random.split(random.PRNGKey(rng_key), 2)
-        svi_result = svi.run(keys[0], num_steps, **svi_kwargs)
-        params = svi_result.params
+        # Without the progress bar, SVI scans eagerly and keeps the arrays as arguments.
+        svi_result = svi.run(
+            keys[0], num_steps, arrays, **({"progress_bar": False} | (svi_kwargs or {}))
+        )
 
         if plot_diagnostics:
             plt.plot(svi_result.losses)
@@ -69,13 +63,15 @@ class VIFitter(BayesianModelFitter):
             plt.ylabel("ELBO loss")
             plt.semilogy()
 
-        predictive = Predictive(guide, params=params, num_samples=num_samples)
-        posterior = predictive(keys[1])
+        # ``sample_posterior`` draws the fitted posterior (the covariance of a Laplace guide
+        # lives in its transform, which ``Predictive(guide)`` never reaches).
+        if hasattr(guide, "sample_posterior"):
+            posterior = guide.sample_posterior(
+                keys[1], svi_result.params, arrays, sample_shape=(num_samples,)
+            )
+        else:
+            posterior = Predictive(guide, params=svi_result.params, num_samples=num_samples)(
+                keys[1], arrays
+            )
 
-        inference_data = self.build_inference_data(
-            posterior, num_chains=1, use_transformed_model=use_transformed_model
-        )
-
-        from ...analysis.results import FitResult
-
-        return FitResult(self, inference_data)
+        return self._result(self.build_inference_data(posterior, num_chains=1))

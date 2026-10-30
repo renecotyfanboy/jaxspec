@@ -3,10 +3,7 @@ import sys
 
 import pytest
 
-from jaxspec.util.misc import catchtime
 
-
-@pytest.mark.fast
 def test_debug_info_script_runs():
     """`jaxspec-debug-info` is the command users run when their install is broken.
 
@@ -24,40 +21,11 @@ def test_debug_info_script_runs():
     assert "not installed" not in result.stdout.split("JAX")[0].split("Packages")[1]
 
 
-def _dummy_task():
-    """Trivial unit of work timed by the catchtime tests below."""
-    return 1
-
-
-def test_catchtime_measures_time_correctly():
-    with catchtime(desc="Test Task", print_time=False) as get_time:
-        result = _dummy_task()
-    assert result == 1
-    assert get_time() > 0
-
-
-def test_catchtime_prints_time_when_print_time_is_true(capfd):
-    with catchtime(desc="Test Task", print_time=True) as get_time:
-        result = _dummy_task()
-    out, err = capfd.readouterr()
-    assert "Test Task" in out
-    assert "seconds" in out
-
-
-def test_catchtime_does_not_print_time_when_print_time_is_false(capfd):
-    with catchtime(desc="Test Task", print_time=False) as get_time:
-        result = _dummy_task()
-    out, err = capfd.readouterr()
-    assert out == ""
-
-
-@pytest.mark.fast
 def test_data_path_finder_resolves_siblings_when_not_required():
     """`require_*=False` must still *look* for the file, only not raise on a miss.
 
-    The flag gated the lookup itself, so `Observation.from_pha_file` (which passes False
-    for all three) always got `(None, None, None)` and produced an all-zero background
-    even with the background file sitting next to the PHA.
+    `Observation.from_file` passes False when given a response, and still needs the
+    background file sitting next to the PHA.
     """
     import os
 
@@ -74,18 +42,66 @@ def test_data_path_finder_resolves_siblings_when_not_required():
     assert bkg is not None and "background" in os.path.basename(bkg).lower()
 
 
-@pytest.mark.fast
-def test_from_pha_file_picks_up_the_background():
+def test_from_file_picks_up_the_background():
     import os
 
-    import numpy as np
-
-    from jaxspec.data import Observation
+    from jaxspec.forward import Observation
 
     pha = "docs/examples/data/PN_spectrum_grp20.fits"
     if not os.path.exists(pha):
         pytest.skip("bundled example PHA not available")
 
-    observation = Observation.from_pha_file(pha)
+    observation = Observation.from_file(pha)
 
-    assert float(np.asarray(observation.folded_background.data).sum()) > 0
+    assert "background" in os.path.basename(observation.background_file).lower()
+
+
+def test_quality_column_wins_over_a_stale_keyword():
+    """The ULX-4 spectra flag their bad channels in the QUALITY column but keep a stale
+    ``QUALITY = 0`` keyword: the column must win."""
+    import numpy as np
+
+    from astropy.io import fits
+
+    from jaxspec.data.ogip import DataPHA
+    from jaxspec.data.util import example_files
+    from jaxspec.forward import Observation
+
+    pha = example_files("NGC7793_ULX4_ALL")["MOS1"]["pha"]
+    assert fits.getheader(pha, "SPECTRUM")["QUALITY"] == 0
+
+    bad = np.r_[0:22, 1998:2400]  # below 0.11 keV and above 9.99 keV
+    np.testing.assert_array_equal(np.flatnonzero(DataPHA.from_file(pha).quality), bad)
+
+    obs = Observation.from_file(pha, band=(0.3, 10.0))
+    assert not obs.grouping.toarray()[:, bad].any()
+    # The last group was channel 1998 alone, [9.99, 9.995] keV.
+    assert obs.groups.e_max[-1] == pytest.approx(9.99)
+
+
+def test_a_response_without_arf():
+    """``(grid, rmf)`` is the response without ARF (e.g. a particle background)."""
+    import numpy as np
+
+    from jaxspec.data.util import example_files
+    from jaxspec.forward import Model, Observation, load_example_observations, load_response
+    from jaxspec.model.additive import Powerlaw
+
+    files = example_files("NGC7793_ULX4_PN")["PN"]
+    response = load_response(files["rmf"])
+    grid, rmf = response.grid, response.rmf
+    read = Observation.from_file(files["pha"], response=(grid, rmf), band=(0.5, 8.0), name="read")
+    mock = Observation.mock((grid, rmf), 1e4, band=(0.5, 8.0), name="mock")
+    reference = load_example_observations("NGC7793_ULX4_PN")["PN"]
+
+    np.testing.assert_array_equal(read.grouped_counts, reference.grouped_counts)
+    model = Model()
+    for obs in (read, mock):
+        assert obs.response.grid is grid and obs.response.arf is None
+        assert obs.response.rmf is rmf
+        model.add(obs, Powerlaw().named(f"src_{obs.name}"))
+
+    counts = model.forward()
+    for obs in (read, mock):
+        assert counts[obs.name].shape == obs.grouped_counts.shape
+        assert np.all(np.isfinite(counts[obs.name])) and np.all(counts[obs.name] > 0)

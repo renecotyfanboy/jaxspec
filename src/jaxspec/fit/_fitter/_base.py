@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import arviz as az
@@ -11,150 +12,110 @@ from jax import Array, random
 from jax.numpy import concatenate
 from numpyro.infer import Predictive
 
-from .._bayesian_model import BayesianModel
-
 if TYPE_CHECKING:
-    from ...analysis.results import FitResult
+    from ...forward.model import Model
+    from ...result import FitResult
 
 
-class BayesianModelFitter(BayesianModel, ABC):
+class Fitter(ABC):
+    """Base class of the fitters: a forward model and the NumPyro model sampled from it.
+
+    The fitter works on a copy of ``model``, and each result on a copy of its own: editing
+    one of them afterwards changes neither the others nor the fits to come. A NumPyro
+    model of your own calls ``model`` itself, so the fitter then fits ``model`` as it is
+    when ``fit`` runs.
+
+    Parameters:
+        model: The forward model to fit.
+        numpyro_model: A NumPyro model to sample instead of ``model.numpyro_model``, with
+            the signature ``(arrays, observed=True)``. It receives ``model.arrays``, should
+            pass them to ``model.forward(values, arrays)`` and declare one
+            ``observed.<observation>`` site per observation, conditioned on the data only
+            when ``observed`` is true (the predictive draws pass ``observed=False``). Each
+            value it gives ``forward`` must be a site named after its parameter, sampled or
+            recorded with ``numpyro.deterministic``: the result reads the parameters from
+            these sites, for its fluxes and plots.
+    """
+
+    def __init__(self, model: Model, numpyro_model: Callable | None = None):
+        if numpyro_model is None:
+            model = model.copy()
+            numpyro_model = model.numpyro_model
+        self.model = model
+        self.numpyro_model = numpyro_model
+
     def build_inference_data(
         self,
         posterior_samples,
         num_chains: int = 1,
         num_predictive_samples: int = 1000,
-        key: Array = random.key(42),
-        use_transformed_model: bool = False,
-        filter_inference_data: bool = True,
-        consolidate_samples: bool = True,
+        key: Array | None = None,
     ) -> az.InferenceData:
         """
         Build an [InferenceData][arviz.InferenceData] object from posterior samples.
 
+        The posterior and prior groups leave out the observed sites and the private sites:
+        the names starting with "_" (e.g. ``_auto_latent``) that are not parameters of the
+        model. The log-likelihood group holds one factor per observation.
+
         Parameters:
             posterior_samples: the samples from the posterior distribution.
             num_chains: the number of chains used to sample the posterior.
-            num_predictive_samples: the number of samples to draw from the prior.
-            key: the random key used to initialize the sampler.
-            use_transformed_model: whether to use the transformed model to build the InferenceData.
-            filter_inference_data: whether to filter the InferenceData to keep only the relevant parameters.
-            consolidate_samples: whether to gather the (possibly device-sharded) posterior samples onto a single device before post-processing. Multi-chain MCMC shards samples across all devices, which inflates peak memory during the predictive/log-likelihood passes; gathering is a no-op on a single device and does not change the results.
+            num_predictive_samples: the number of prior draws per chain.
+            key: the random key of the predictive draws.
         """
+        arrays = self.model.arrays
+        observations = {f"observed.{name}": value for name, value in arrays["data"].items()}
+        # Gathered on one device, the (possibly sharded) samples bound the memory of the
+        # predictive passes.
+        posterior_samples = jax.device_put(posterior_samples, jax.devices()[0])
 
-        numpyro_model = (
-            self.transformed_numpyro_model if use_transformed_model else self.numpyro_model
+        keys = random.split(random.key(42) if key is None else key, 2)
+        likelihood = numpyro.infer.log_likelihood(self.numpyro_model, posterior_samples, arrays)
+        posterior_predictive = Predictive(self.numpyro_model, posterior_samples)(
+            keys[0], arrays, observed=False
         )
-
-        # Predictive post-processing uses less memory with samples on one device.
-        if consolidate_samples:
-            posterior_samples = jax.device_put(posterior_samples, jax.devices()[0])
-
-        keys = random.split(key, 3)
-
-        posterior_predictive = Predictive(numpyro_model, posterior_samples)(keys[0], observed=False)
-
-        # VI samples the guide, which has no deterministic sites; the predictive pass
-        # just recomputed them from these samples. MCMC and NS already carry theirs.
+        # VI draws the guide, which has no deterministic sites: take them from the
+        # predictive pass. MCMC and NS already carry theirs.
         posterior_samples = posterior_samples | {
-            site: posterior_predictive[site]
-            for site in self._deterministic_site_names
-            if site not in posterior_samples and site in posterior_predictive
+            site: value
+            for site, value in posterior_predictive.items()
+            if site not in likelihood and site not in posterior_samples
         }
-
-        prior = Predictive(numpyro_model, num_samples=num_predictive_samples * num_chains)(
-            keys[1], observed=False
-        )
-
-        log_likelihood = numpyro.infer.log_likelihood(numpyro_model, posterior_samples)
-        if len(log_likelihood.keys()) > 1:
-            log_likelihood["full"] = concatenate([ll for _, ll in log_likelihood.items()], axis=1)
-            log_likelihood["observed.all"] = concatenate(
-                [ll for k, ll in log_likelihood.items() if k.startswith("observed.")], axis=1
-            )
-
-            has_stochastic_bg = any(
-                bg.is_stochastic for bg in self.forward_model.background.values()
-            )
-            if has_stochastic_bg:
-                log_likelihood["observed_background.all"] = concatenate(
-                    [
-                        ll
-                        for k, ll in log_likelihood.items()
-                        if k.startswith("observed_background.")
-                    ],
-                    axis=1,
-                )
-
-        seeded_model = numpyro.handlers.substitute(
-            numpyro.handlers.seed(numpyro_model, keys[2]),
-            substitute_fn=numpyro.infer.init_to_sample,
-        )
-
-        observations = {
-            name: site["value"]
-            for name, site in numpyro.handlers.trace(seeded_model).get_trace().items()
-            if site["type"] == "sample" and site["is_observed"]
-        }
-
-        def reshape_first_dimension(arr):
-            new_dim = arr.shape[0] // num_chains
-            new_shape = (num_chains, new_dim) + arr.shape[1:]
-            return arr.reshape(new_shape)
-
+        # A node name may start with "_" too: its parameters are not private.
+        parameters = set(self.model.parameters.names)
         posterior_samples = {
-            key: reshape_first_dimension(value) for key, value in posterior_samples.items()
+            k: v for k, v in posterior_samples.items() if k in parameters or not k.startswith("_")
         }
-        prior = {key: value[None, :] for key, value in prior.items()}
-        posterior_predictive = {
-            key: reshape_first_dimension(value) for key, value in posterior_predictive.items()
-        }
-        log_likelihood = {
-            key: reshape_first_dimension(value) for key, value in log_likelihood.items()
-        }
+        # Limited to these sites, the prior pass skips the forward model and the Poisson draws.
+        prior = Predictive(
+            self.numpyro_model,
+            num_samples=num_predictive_samples * num_chains,
+            return_sites=list(posterior_samples),
+        )(keys[1], arrays, observed=False)
 
-        inference_data = az.from_dict(
-            posterior_samples,
-            prior=prior,
-            posterior_predictive=posterior_predictive,
-            log_likelihood=log_likelihood,
+        log_likelihood = {site: value for site, value in likelihood.items() if site in observations}
+        if len(log_likelihood) > 1:
+            log_likelihood["full"] = concatenate(list(log_likelihood.values()), axis=1)
+
+        def chains(value):
+            return value.reshape((num_chains, value.shape[0] // num_chains, *value.shape[1:]))
+
+        return az.from_dict(
+            {k: chains(v) for k, v in posterior_samples.items()},
+            # In the order of the posterior.
+            prior={k: prior[k][None, :] for k in posterior_samples if k in prior},
+            posterior_predictive={
+                k: chains(v) for k, v in posterior_predictive.items() if k in observations
+            },
+            log_likelihood={k: chains(v) for k, v in log_likelihood.items()},
             observed_data=observations,
         )
 
-        return (
-            self.filter_inference_data(inference_data) if filter_inference_data else inference_data
-        )
+    def _result(self, inference_data) -> FitResult:
+        from ...result import FitResult
 
-    def filter_inference_data(
-        self,
-        inference_data: az.InferenceData,
-    ) -> az.InferenceData:
-        """
-        Filter the inference data to keep only the relevant parameters for the observations.
-
-        - Removes private parameters (e.g. starting with "_")s
-        - Removes parameters build from reparametrised variables (e.g. ending with `"_base"`)
-        """
-
-        predictive_parameters = []
-
-        for key in self.forward_model.observations:
-            predictive_parameters.append(f"observed.{key}")
-            if self.forward_model.background.get(key) is not None:
-                predictive_parameters.append(f"observed_background.{key}")
-
-        inference_data.posterior_predictive = inference_data.posterior_predictive[
-            predictive_parameters
-        ]
-
-        parameters = [
-            x
-            for x in inference_data.posterior.keys()
-            if not (x.endswith("_base") or x.startswith("_"))
-        ]
-        inference_data.posterior = inference_data.posterior[parameters]
-        inference_data.prior = inference_data.prior[parameters]
-
-        return inference_data
+        return FitResult(self.model.copy(), inference_data)
 
     @abstractmethod
     def fit(self, **kwargs) -> FitResult: ...

@@ -1,39 +1,32 @@
 [project]
 name = "jaxspec"
-version = "0.4.1"
+version = "0.5.0"
 description = "jaxspec is a bayesian spectral fitting library for X-ray astronomy."
 authors = [{ name = "sdupourque", email = "sdupourque@irap.omp.eu" }]
 requires-python = ">=3.11,<3.13"
 readme = "README.md"
 license = "MIT"
 dependencies = [
-    # jaxspec reaches into flax nnx internals (nnx.split/clone bucket semantics,
-    # numpyro_mutable holders, the ForwardModel._aux container that exists solely to
-    # dodge a tracer leak). Those are not public API, so both flax and numpyro carry a
-    # tight upper bound: a minor release of either can break every installed jaxspec
-    # retroactively. Widen only after running the full suite, `tests/test_inference.py`
-    # included — the fast subset does not exercise the numpyro trace path.
-    "flax>=0.12.4,<0.13",
-    "numpyro>=0.21,<0.22",
+    # numpyro keeps an upper bound: the fitters rely on `infer.util.log_density` /
+    # `log_likelihood` taking the model arguments, on `AutoGuide.sample_posterior`, and
+    # on the private `NestedSampler._results` for the evidence. Widen only after running
+    # the full suite, `tests/test_inference.py` included — the fast subset does not
+    # exercise every fitter.
+    "numpyro>=0.21,<0.23",
     "jax>=0.5.0,<0.10",
-    "numpy<2.5",
+    "numpy<2.6",
     "pandas>=2.2.0,<3",
     "astropy>=6.0.0,<8",
     "networkx~=3.1",
+    "equinox>=0.13.8",
+    "treescope>=0.1.10",
     "matplotlib>=3.8.0,<4",
     "arviz>=0.17.1,<0.24.0",
     "chainconsumer>=1.1.2,<2",
     "cmasher>=1.6.3,<2",
-    "sparse>=0.18",
-    # Upper bound inherited from an automated bump that was reverted once (#214, #237);
-    # the reason was never recorded. scipy is used for sparse assembly in
-    # `data/obsconf.py` and `gammaln` in `analysis/results.py`, so test those before
-    # widening.
-    "scipy<1.16",
-    "mendeleev>=0.15,<1.2",
+    "scipy<1.19",
     "pooch>=1.8.2,<2",
     "interpax>=0.3.5,<0.4",
-    "seaborn>=0.13.2",
 ]
 
 [project.urls]
@@ -59,6 +52,7 @@ test = [
     "pytest>=8.0.0,<9",
     "testbook>=0.4.2,<0.5",
     "jaxns>=2.6.9",
+    "optax>=0.2.2",
 ]
 dev = [
     "pre-commit>=3.5,<5.0",

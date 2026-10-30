@@ -2,8 +2,8 @@
 
 ## How can I load multiple spectra to fit ?
 
-Simply pass a list or dictionnary of [`ObsConfiguration`][jaxspec.data.obsconf.ObsConfiguration] objects when building your
-fitter object.
+Add a path from your spectral model to each of them in the same
+[`Model`][jaxspec.forward.model.Model], e.g. `model.add(obs, src)` for each observation.
 
 ## Why should I use `jaxspec` over `xspec` or associated ?
 
@@ -24,10 +24,8 @@ directly comparable. The multicolor disk models ([`Diskbb`][jaxspec.model._addit
 [`Diskpbb`][jaxspec.model._additive.disk.Diskpbb]) normalize by the photon flux over a band rather than by
 $\cos i (r_{\text{in}}/d)^2$. Their `norm` is therefore the unabsorbed photon flux in the configured `flux_band`
 (0.5--10 keV by default), and should not be compared directly with XSPEC's fitted normalization. The equivalent
-XSPEC value is recorded for every draw as `norm_xspec`: fully shared components appear in inference data as
-`derived.spectrum.<component>.norm_xspec`, while observation-scoped components appear as
-`derived.forward.spectrum.<observation>.<component>.norm_xspec`. The chain table and plots display the same value
-as `<component>.norm_xspec`, with an observation label when scoped.
+XSPEC value is recorded for every draw as `norm_xspec`, in the inference data and in the chain, under the name
+`derived.<model>.<component>.norm_xspec`.
 
 ## Why is there no $\chi^2$ statistic ?
 

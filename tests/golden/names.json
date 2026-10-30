@@ -1,0 +1,53 @@
+{
+  "prefixes": {
+    "spectrum.": "src."
+  },
+  "exact": {
+    "forward.instrument.PN.gain.factor": "PN.src.scale",
+    "forward.instrument.MOS1.gain.factor": "MOS1.src.scale",
+    "forward.instrument.MOS2.gain.factor": "MOS2.src.scale",
+    "forward.instrument.PN.shift.offset": "PN_shift.offset",
+    "forward.instrument.MOS1.shift.offset": "MOS1_shift.offset",
+    "forward.instrument.MOS2.shift.offset": "MOS2_shift.offset",
+    "instrument.shift.offset": "PN_shift.offset",
+    "forward.background.PN.countrate": "PN.background.counts",
+    "forward.background.MOS1.countrate": "MOS1.background.counts",
+    "forward.background.MOS2.countrate": "MOS2.background.counts",
+    "observed_background.PN": "observed.PN_bkg",
+    "observed_background.MOS1": "observed.MOS1_bkg",
+    "observed_background.MOS2": "observed.MOS2_bkg"
+  },
+  "branches": {
+    "p+p": {
+      "powerlaw_1": [
+        "powerlaw_1",
+        "powerlaw_2"
+      ]
+    },
+    "t*powerlaw+t*gauss": {
+      "tbabs_1*powerlaw_1": [
+        "tbabs_1*powerlaw_1"
+      ],
+      "tbabs_1*gauss_1": [
+        "tbabs_2*gauss_1"
+      ]
+    },
+    "sub+sub": {
+      "tbabs_1*powerlaw_1": [
+        "tbabs_2*powerlaw_2",
+        "tbabs_2*powerlaw_2"
+      ]
+    }
+  },
+  "params": {
+    "sub+sub": {
+      "tbabs_2.nh": "tbabs_1.nh",
+      "powerlaw_2.alpha": "powerlaw_1.alpha",
+      "powerlaw_2.norm": "powerlaw_1.norm"
+    }
+  },
+  "notes": {
+    "C3": "0.5 applies the shift to the model before resampling; parity at rtol 1e-3.",
+    "C6": "blackbodyrad_1.kT = half(powerlaw_1.alpha), a Link in 0.5."
+  }
+}

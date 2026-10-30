@@ -3,8 +3,8 @@
 [`ATable`][jaxspec.model.tabulated.ATable], [`MTable`][jaxspec.model.tabulated.MTable],
 and [`ETable`][jaxspec.model.tabulated.ETable] load the OGIP 92-009 FITS format and
 interpolate it over model parameters and requested energy bins. They remain
-differentiable with respect to model parameters and bin edges. Import them explicitly;
-they require a table path and therefore are not included in ``jaxspec.model.list``.
+differentiable with respect to model parameters and bin edges. Import them explicitly:
+they require a table path, so ``jaxspec.model`` does not import them.
 """
 
 from __future__ import annotations
@@ -13,24 +13,24 @@ import keyword
 import os
 import re
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import product
 from pathlib import Path
 
-import flax.nnx as nnx
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 
-from .abc import AdditiveComponent, MultiplicativeComponent
-from .instrument import redistribute
+from ._energy_bins import EnergyBins
+from .abc import AdditiveComponent, ModelComponent, MultiplicativeComponent
+from .node import Param, param, param_set, to_param
 
 
 @dataclass(frozen=True, eq=False)
 class _OGIPTable:
     """Static, cached arrays loaded from one OGIP 92-009 table-model file."""
 
-    name: str
     additive: bool
     redshift: bool
     escale: bool
@@ -43,15 +43,19 @@ class _OGIPTable:
     grids: tuple[np.ndarray, ...]
     e_edges: np.ndarray
     spectra: np.ndarray  # (1 + n_add, *grid_shape, n_energy_bins)
+    energy_range: tuple[float, float]  # of the file, kept when energy_band crops e_edges
 
 
 def _sanitize_parameter_name(raw: str, taken: set[str]) -> str:
-    """Turn a FITS parameter name into a usable nnx attribute / prior-key segment.
+    """Turn a FITS parameter name into a usable parameter-name segment.
 
-    ``.`` breaks the dotted-path grammar, ``[``/``]`` are parsed as an observation
-    scope, and a leading underscore marks non-parameter state — so everything
-    non-alphanumeric collapses to ``_``. Collisions (with reserved names such as
-    ``norm``/``z``/``escale``, or between sanitized names) get a numeric suffix.
+    Parameter names are dotted paths, matched as glob patterns and given as keyword
+    arguments, so every run of characters other than letters, digits and ``_`` becomes
+    ``_`` (underscores trimmed at both ends), a leading digit gets a ``p`` prefix and a
+    Python keyword a trailing ``_``.
+    Collisions (with reserved names such as ``norm``/``z``/``escale``, the constructor
+    and hook arguments such as ``path``/``energy``, or between sanitized names) get a
+    numeric suffix.
     """
     name = re.sub(r"\W+", "_", raw.strip()).strip("_")
     if not name:
@@ -103,7 +107,6 @@ def _load_ogip_table(path: str, signature: tuple[int, int]) -> _OGIPTable:
         escale = bool(primary.get("ESCALE", False))
         lo_limit = float(primary["LOELIMIT"]) if "LOELIMIT" in primary else None
         hi_limit = float(primary["HIELIMIT"]) if "HIELIMIT" in primary else None
-        model_name = str(primary.get("MODLNAME", Path(path).stem)).strip()
 
         parameters = hdul["PARAMETERS"]
         n_int = int(parameters.header["NINTPARM"])
@@ -168,7 +171,6 @@ def _load_ogip_table(path: str, signature: tuple[int, int]) -> _OGIPTable:
         )
 
     return _OGIPTable(
-        name=model_name,
         additive=additive,
         redshift=redshift,
         escale=escale,
@@ -181,6 +183,7 @@ def _load_ogip_table(path: str, signature: tuple[int, int]) -> _OGIPTable:
         grids=tuple(grids),
         e_edges=e_edges,
         spectra=np.ascontiguousarray(spectra),
+        energy_range=(float(e_edges[0]), float(e_edges[-1])),
     )
 
 
@@ -199,35 +202,36 @@ def _restricted_ogip_table(
         )
     (indices,) = np.nonzero(keep)
     i0, i1 = int(indices[0]), int(indices[-1]) + 1
-    return _OGIPTable(
-        name=table.name,
-        additive=table.additive,
-        redshift=table.redshift,
-        escale=table.escale,
-        lo_limit=table.lo_limit,
-        hi_limit=table.hi_limit,
-        int_names=table.int_names,
-        add_names=table.add_names,
-        initial=table.initial,
-        methods=table.methods,
-        grids=table.grids,
+    return replace(
+        table,
         e_edges=np.ascontiguousarray(table.e_edges[i0 : i1 + 1]),
         spectra=np.ascontiguousarray(table.spectra[..., i0:i1]),
     )
 
 
-class _TableComponent:
+def _running_integral(per_table_bin, edges, scale):
+    """Integral of a per-table-bin quantity from the first table edge, read at ``E * scale``."""
+    cumulative = jnp.concatenate([jnp.zeros(1), jnp.cumsum(per_table_bin)])
+    return lambda energy: jnp.interp(energy * scale, jnp.asarray(edges), cumulative)
+
+
+class _TableComponent(ModelComponent):
     """Shared machinery of the three table-model components.
 
-    Mixin only — the concrete classes pick their algebra by also subclassing
-    ``AdditiveComponent`` or ``MultiplicativeComponent``.
+    The concrete classes pick their algebra by also subclassing ``AdditiveComponent`` or
+    ``MultiplicativeComponent``. The tabulated arrays are fields, so an evaluation receives
+    them as arguments; ``table`` keeps the host-side metadata (grids, limits, names).
     """
 
-    _table: _OGIPTable
-    _int_names: tuple[str, ...]
-    _add_names: tuple[str, ...]
+    #: The interpolation and additional parameters, named after the FITS file.
+    table_params: tuple[tuple[str, Param], ...] = param_set()
+    escale: Param | None = eqx.field(static=True, default=None)
+    z: Param | None = eqx.field(static=True, default=None)
+    spectra: np.ndarray = eqx.field(repr=False, default=None)
+    e_edges: np.ndarray = eqx.field(repr=False, default=None)
+    table: _OGIPTable = eqx.field(static=True, repr=False, default=None)
 
-    def _init_table(self, path: str | Path, energy_band: tuple[float, float] | None):
+    def _init_table(self, path, energy_band, values: dict):
         path = str(Path(path).expanduser().resolve())
         signature = _file_signature(path)
         if energy_band is None:
@@ -245,34 +249,61 @@ class _TableComponent:
                 f"load it with {wanted} instead."
             )
 
-        self._table = table
-        # Prevent FITS parameter names from shadowing the component API.
+        self.table = table
+        self.spectra, self.e_edges = table.spectra, table.e_edges
+        # FITS names avoid the component's public attributes, its norm/z/escale parameters
+        # and the arguments of the constructor and hooks that receive parameter values as
+        # keywords.
         taken = {attr for attr in dir(type(self)) if not attr.startswith("_")}
-        taken |= {"norm", "z", "escale"}
-        self._int_names = tuple(_sanitize_parameter_name(raw, taken) for raw in table.int_names)
-        self._add_names = tuple(_sanitize_parameter_name(raw, taken) for raw in table.add_names)
-        for name, value in zip(self._int_names + self._add_names, table.initial):
-            setattr(self, name, nnx.Param(float(value)))
-        if table.escale:
-            self.escale = nnx.Param(1.0)
-        if table.redshift:
-            self.z = nnx.Param(0.0)
+        taken |= {"norm", "z", "escale", "self", "energy", "path", "energy_band"}
+        if expect_additive:
+            taken |= {"e_low", "e_high"}  # integrated_continuum
+        names = tuple(
+            _sanitize_parameter_name(raw, taken) for raw in table.int_names + table.add_names
+        )
+        declared = {"escale"} if table.escale else set()
+        declared |= {"z"} if table.redshift else set()
+        unknown = set(values) - set(names) - declared
+        if unknown:
+            raise TypeError(
+                f"Unknown parameters {sorted(unknown)}; the table has {names}, plus z and "
+                "escale when the file sets REDSHIFT and ESCALE"
+            )
+        self.table_params = tuple(
+            (name, to_param(values.get(name), float(initial)))
+            for name, initial in zip(names, table.initial)
+        )
+        self.escale = to_param(values.get("escale"), 1.0) if table.escale else None
+        self.z = to_param(values.get("z"), 0.0) if table.redshift else None
+
+    def prepare(self, e_low, e_high) -> _TableComponent:
+        """Itself, once checked that ``energy_band`` kept every energy of the file that
+        these bins reach."""
+        lo, hi = float(np.min(e_low)), float(np.max(e_high))
+        edges, (file_lo, file_hi) = self.e_edges, self.table.energy_range
+        if (lo < edges[0] and edges[0] > file_lo) or (hi > edges[-1] and edges[-1] < file_hi):
+            raise ValueError(
+                f"energy_band cropped the table to [{edges[0]:.4g}, {edges[-1]:.4g}] keV, but "
+                f"it is evaluated on [{lo:.4g}, {hi:.4g}] keV: widen energy_band to cover these "
+                "energies (a response's energy grid is wider than the fit band), or drop it."
+            )
+        return self
 
     @property
     def table_parameters(self) -> dict[str, str]:
-        """Mapping from nnx attribute name (= prior-key segment) to the raw FITS name."""
-        table = self._table
-        return dict(zip(self._int_names + self._add_names, table.int_names + table.add_names))
+        """Mapping from parameter name to the raw FITS name."""
+        table = self.table
+        return dict(zip((name for name, _ in self.table_params), table.int_names + table.add_names))
 
-    def _energy_scale(self):
+    def _energy_scale(self, values):
         """Return ``(edge_scale, one_plus_z)``: table energies are read at
         ``E * (1 + z) / escale`` and additive fluxes carry a ``1/(1+z)`` factor."""
-        table = self._table
-        one_plus_z = 1.0 + jnp.asarray(self.z) if table.redshift else jnp.asarray(1.0)
-        scale = one_plus_z / jnp.asarray(self.escale) if table.escale else one_plus_z
+        table = self.table
+        one_plus_z = 1.0 + values["z"] if table.redshift else jnp.asarray(1.0)
+        scale = one_plus_z / values["escale"] if table.escale else one_plus_z
         return scale, one_plus_z
 
-    def _interpolated_table_values(self):
+    def _interpolated_table_values(self, values):
         """Multilinear interpolation of the tabulated spectra at the current parameters.
 
         Returns the combined ``INTPSPEC + sum_i q_i * ADDSP_i`` array over the table's
@@ -281,12 +312,14 @@ class _TableComponent:
         what APEC does with kT). METHOD=1 parameters interpolate with logarithmic
         weights in the parameter value; the spectra are always combined linearly.
         """
-        table = self._table
-        spectra = jnp.asarray(table.spectra)
+        table = self.table
+        names = [name for name, _ in self.table_params]
+        n_int = len(table.grids)
+        spectra = jnp.asarray(self.spectra)
 
         indices, weights = [], []
-        for name, method, grid in zip(self._int_names, table.methods, table.grids):
-            value = jnp.clip(jnp.asarray(getattr(self, name)), grid[0], grid[-1])
+        for name, method, grid in zip(names[:n_int], table.methods, table.grids):
+            value = jnp.clip(values[name], grid[0], grid[-1])
             if grid.size == 1:
                 indices.append((jnp.zeros((), dtype=int), jnp.zeros((), dtype=int)))
                 weights.append(jnp.zeros(()))
@@ -308,8 +341,8 @@ class _TableComponent:
             interpolated = interpolated + corner_weight * spectra[(slice(None), *corner_index)]
 
         combined = interpolated[0]
-        if self._add_names:
-            q = jnp.stack([jnp.asarray(getattr(self, name)) for name in self._add_names])
+        if add_names := names[n_int:]:
+            q = jnp.stack([values[name] for name in add_names])
             combined = combined + q @ interpolated[1:]
         return combined
 
@@ -330,46 +363,50 @@ class ATable(_TableComponent, AdditiveComponent):
         * `path`: OGIP 92-009 table-model FITS file.
         * `energy_band`: optional `(e_min, e_max)` in keV cropping the tabulated energy
           bins at load time (cropped copies are cached and shared between instances).
-          When fitting a redshift or energy scale, widen the band so
-          $E \times (1+z)/E_{\text{scale}}$ stays covered, or flux is silently lost.
+          It must cover the energy grid of the response, which is wider than the fit
+          band: evaluating the model beyond the crop raises. When fitting a redshift or
+          energy scale, widen the band so $E \times (1+z)/E_{\text{scale}}$ stays
+          covered, or flux is silently lost.
 
     !!! abstract "Parameters"
         Read from the file's `PARAMETERS` extension: one fittable parameter per row,
         renamed to valid dotted-path segments (see `table_parameters` for the mapping),
         plus `escale` when the file sets `ESCALE`, `z` when it sets `REDSHIFT`, and
-        `norm` (normalisation of the spectrum). Every parameter needs a prior entry
-        (a fixed value is enough to freeze it).
+        `norm` (normalisation of the spectrum). Every parameter needs a prior or a fixed
+        value before inference.
 
     !!! warning
         Parameter values outside the tabulated grid are clipped to the nearest grid
         node (XSPEC raises a hard error instead) — keep priors inside the grid.
         Bins outside the tabulated energy range get zero flux (XSPEC ignores
         `LOELIMIT`/`HIELIMIT` for additive tables, and so does jaxspec). Energy flux
-        uses a mid-bin approximation, like every purely bin-integrated component.
-        The table is baked into the compiled program as a constant: instances built
-        from the same file share one in-memory copy, but very large tables cost their
-        full size once per compiled fit.
+        weights the flux of `n_points - 1` sub-bins by their mid energies.
+        Instances built from the same file share one in-memory copy of the table.
         Enable float64 (`jax.config.update("jax_enable_x64", True)`) when the per-bin
         fluxes span many decades: the rebinning cumulative sum saturates single
         precision and silently corrupts the faint tail otherwise.
     """
 
-    def __init__(self, path: str | Path, energy_band: tuple[float, float] | None = None):
-        self._init_table(path, energy_band)
-        self.norm = nnx.Param(1.0)
+    norm: Param = param(1.0)
 
-    def integrated_continuum(self, e_low, e_high):
-        table = self._table
-        spectrum = self._interpolated_table_values()
-        scale, one_plus_z = self._energy_scale()
-        flux = redistribute(
-            spectrum,
-            jnp.asarray(table.e_edges[:-1]),
-            jnp.asarray(table.e_edges[1:]),
-            e_low * scale,
-            e_high * scale,
-        )
-        return jnp.asarray(self.norm) * flux / one_plus_z
+    def __init__(
+        self,
+        path: str | Path,
+        energy_band: tuple[float, float] | None = None,
+        *,
+        norm=None,
+        name=None,
+        **values,
+    ):
+        self._init_table(path, energy_band, values)
+        self.norm = norm
+        self.name = name
+
+    def cumulative_continuum(self, energy, *, norm, **values):
+        spectrum = self._interpolated_table_values(values)
+        scale, one_plus_z = self._energy_scale(values)
+        flux = _running_integral(spectrum, self.e_edges, scale)(energy)
+        return norm * flux / one_plus_z
 
 
 class MTable(_TableComponent, MultiplicativeComponent):
@@ -388,15 +425,16 @@ class MTable(_TableComponent, MultiplicativeComponent):
         * `path`: OGIP 92-009 table-model FITS file.
         * `energy_band`: optional `(e_min, e_max)` in keV cropping the tabulated energy
           bins at load time (cropped copies are cached and shared between instances).
-          When fitting a redshift or energy scale, widen the band so
-          $E \times (1+z)/E_{\text{scale}}$ stays covered, or the out-of-range factor
-          silently applies instead.
+          It must cover the energy grid of the response, which is wider than the fit
+          band: evaluating the model beyond the crop raises. When fitting a redshift or
+          energy scale, widen the band so $E \times (1+z)/E_{\text{scale}}$ stays
+          covered, or the out-of-range factor silently applies instead.
 
     !!! abstract "Parameters"
         Read from the file's `PARAMETERS` extension: one fittable parameter per row,
         renamed to valid dotted-path segments (see `table_parameters` for the mapping),
         plus `escale` when the file sets `ESCALE` and `z` when it sets `REDSHIFT`.
-        Every parameter needs a prior entry (a fixed value is enough to freeze it).
+        Every parameter needs a prior or a fixed value before inference.
 
     !!! warning
         Parameter values outside the tabulated grid are clipped to the nearest grid
@@ -405,56 +443,61 @@ class MTable(_TableComponent, MultiplicativeComponent):
         the file when present, and 1.0 otherwise. A bin partially covering the low end
         of the table averages over its covered fraction; XSPEC 12.15.1 drops such bins
         entirely (asymmetrically with the high end) — jaxspec keeps the symmetric,
-        integral-consistent behaviour. The table is baked into the compiled program as
-        a constant: instances built from the same file share one in-memory copy.
+        integral-consistent behaviour. Instances built from the same file share one
+        in-memory copy of the table.
         Enable float64 (`jax.config.update("jax_enable_x64", True)`) when the factors
         span many decades: the rebinning cumulative sum saturates single precision.
     """
 
-    def __init__(self, path: str | Path, energy_band: tuple[float, float] | None = None):
-        self._init_table(path, energy_band)
+    def __init__(
+        self,
+        path: str | Path,
+        energy_band: tuple[float, float] | None = None,
+        *,
+        name=None,
+        **values,
+    ):
+        self._init_table(path, energy_band, values)
+        self.name = name
 
     def _transform(self, values):
         """Hook mapping combined table values to the multiplicative factor."""
         return values
 
     def _out_of_range_factor(self, below, above):
-        table = self._table
+        table = self.table
         lo = 1.0 if table.lo_limit is None else table.lo_limit
         hi = 1.0 if table.hi_limit is None else table.hi_limit
         return jnp.where(below, lo, jnp.where(above, hi, 1.0))
 
-    def _factor(self, e_low, e_high, n_points=2):
+    def _factor(self, bins: EnergyBins, values: dict, n_points: int = 2):
         # Average over covered table widths rather than point-sampling the factor.
-        table = self._table
-        values = self._interpolated_table_values()
-        table_lo = jnp.asarray(table.e_edges[:-1])
-        table_hi = jnp.asarray(table.e_edges[1:])
-        widths = jnp.asarray(np.diff(table.e_edges))
-
-        scale, _ = self._energy_scale()
-        lo, hi = e_low * scale, e_high * scale
-        covered_integral = redistribute(values * widths, table_lo, table_hi, lo, hi)
-        covered_width = redistribute(widths, table_lo, table_hi, lo, hi)
+        table_values = self._interpolated_table_values(values)
+        edges = jnp.asarray(self.e_edges)
+        widths = jnp.diff(edges)
+        scale, _ = self._energy_scale(values)
+        covered_integral = bins.difference(_running_integral(table_values * widths, edges, scale))
+        covered_width = bins.difference(_running_integral(widths, edges, scale))
         in_range = covered_width > 0
         average = self._transform(covered_integral / jnp.where(in_range, covered_width, 1.0))
         # Limits are final factors, not optical depths for ETable.
-        out_value = self._out_of_range_factor(hi <= table_lo[0], lo >= table_hi[-1])
+        lo, hi = bins.e_low * scale, bins.e_high * scale
+        out_value = self._out_of_range_factor(hi <= edges[0], lo >= edges[-1])
         factor = jnp.where(in_range, average, out_value)
         # A clipped shift can collapse both bin edges.
-        return jnp.where(e_high > e_low, factor, 0.0)
+        return jnp.where(bins.e_high > bins.e_low, factor, 0.0)
 
-    def factor(self, energy):
+    def factor(self, energy, **values):
         """Pointwise factor (step function over the table bins) for direct calls;
         the fit hot path goes through the exact bin-averaged ``_factor`` instead."""
-        table = self._table
-        values = self._interpolated_table_values()
-        edges = jnp.asarray(table.e_edges)
-        scaled = energy * self._energy_scale()[0]
-        i = jnp.clip(jnp.searchsorted(edges, scaled, side="right") - 1, 0, values.shape[-1] - 1)
+        table_values = self._interpolated_table_values(values)
+        edges = jnp.asarray(self.e_edges)
+        scaled = energy * self._energy_scale(values)[0]
+        last = table_values.shape[-1] - 1
+        i = jnp.clip(jnp.searchsorted(edges, scaled, side="right") - 1, 0, last)
         out_value = self._out_of_range_factor(scaled < edges[0], scaled >= edges[-1])
         return jnp.where(
-            (scaled >= edges[0]) & (scaled < edges[-1]), self._transform(values[i]), out_value
+            (scaled >= edges[0]) & (scaled < edges[-1]), self._transform(table_values[i]), out_value
         )
 
 

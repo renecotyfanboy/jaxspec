@@ -1,27 +1,60 @@
+"""Readers of OGIP files: spectra (PHA), effective areas (ARF) and redistribution matrices
+(RMF, or RSP when they include the area)."""
+
 import os
 import warnings
 
 import astropy.units as u
 import numpy as np
-import sparse
+import scipy.sparse
 
 from astropy.io import fits
-from astropy.table import QTable, Table
+from astropy.table import Table
 
-from ._validation import (
-    channel_vector,
-    detector_channels,
-    energy_bins,
-    exposure_seconds,
-    nonnegative_values,
-    poisson_counts,
-    quantity_values,
-    require_unmasked,
-)
+# Suffix of a path naming the background spectrum stored in a PHA file.
+_BACKGROUND = "[BKG]"
+
+
+def _values(column, unit) -> np.ndarray:
+    """A column as a float array in ``unit``.
+
+    A column read from a file carries the unit of its ``TUNIT`` keyword and is converted
+    (energies in eV, areas in m²); a column without one, or a plain array, is taken in
+    ``unit``, the one the OGIP standards prescribe (keV, cm²).
+    """
+    stored = getattr(column, "unit", None)
+    if isinstance(stored, u.UnitBase) and not isinstance(stored, u.UnrecognizedUnit):
+        try:
+            return u.Quantity(column, dtype=np.float64).to_value(unit)
+        except u.UnitConversionError:
+            name = getattr(column, "name", None) or "column"
+            raise ValueError(f"The {name} column is in {stored}, not in {unit}.") from None
+    return np.asarray(column, dtype=np.float64)
+
+
+def _area_factor(column) -> float | None:
+    """The factor to cm² of a column in units of area; None for a column without unit or in
+    any other unit, taken as it is."""
+    unit = getattr(column, "unit", None)
+    if isinstance(unit, u.UnitBase) and unit.is_equivalent(u.cm**2):
+        return float(unit.to(u.cm**2))
+    return None
+
+
+def _positions(channel: np.ndarray, numbers: np.ndarray) -> np.ndarray:
+    """The positions in ``channel`` of the channels ``numbers``, which must all be there."""
+    order = np.argsort(channel)
+    found = np.minimum(np.searchsorted(channel[order], numbers), channel.size - 1)
+    missing = channel[order][found] != numbers
+    if missing.any():
+        raise ValueError(
+            "The MATRIX extension names channels that are not in EBOUNDS: "
+            f"{np.unique(numbers[missing])[:10].tolist()}."
+        )
+    return order[found]
 
 
 def _from_header_or_column(header, data, key):
-    """Read scalar header metadata or its per-channel column representation."""
     if key in header:
         return header[key]
     if key in data.colnames:
@@ -30,8 +63,18 @@ def _from_header_or_column(header, data, key):
         raise ValueError(f"No {key} found in the PHA file.")
 
 
+def _column_or_none(header, data, key):
+    """The column ``key``, or None when the header sets ``key = 0``. A column wins over its
+    keyword: grouping tools can add the column and leave a stale ``= 0`` keyword behind
+    (Sherpa and XSPEC read the column too)."""
+    if key in data.colnames:
+        return data[key]
+    if header.get(key) == 0:
+        return None
+    raise ValueError(f"No {key} column found in the PHA file.")
+
+
 def _reject_unsupported_hduclas(header, key, bad_value):
-    """Reject a PHA classification unsupported by the event-count loader."""
     if header.get(key) == bad_value:
         raise ValueError(
             f"The {key}={bad_value} keyword in the PHA file is not supported."
@@ -39,247 +82,73 @@ def _reject_unsupported_hduclas(header, key, bad_value):
         )
 
 
-def _rmf_integer_vector(values, *, name):
-    """Decode active compressed-row integers without truncating or wrapping labels.
+def _spectrum_extension(pha_file: str | os.PathLike) -> tuple[str, int, fits.Header]:
+    """The file, the index and the header of the SPECTRUM extension a PHA path names.
 
-    A scalar FITS column and a one-element vector describe the same group. This
-    helper accepts both, while leaving unused fixed-width padding to the caller.
+    ``<file>[BKG]`` names the background spectrum stored in ``<file>`` (``HDUCLAS2 =
+    'BKG'``), as in a Chandra Source Catalog pha3 file; ``<file>`` names its spectrum, or
+    its other one when it holds a background spectrum too.
     """
-    array = np.asarray(require_unmasked(values, name=name)).reshape(-1)
-    if array.dtype.kind not in "iuf" or not np.isfinite(array).all():
-        raise ValueError(f"{name} must contain finite integers.")
-    if array.dtype.kind == "f":
-        valid = np.all(array == np.floor(array)) and np.all(
-            (array >= -(2**63)) & (array < float(2**63))
-        )
-    elif array.dtype.kind == "u":
-        valid = np.all(array <= np.iinfo(np.int64).max)
-    else:
-        valid = True
-    if not valid:
-        raise ValueError(f"{name} must contain exact signed 64-bit integers.")
-    return array.astype(np.int64, copy=False)
+    path = str(pha_file)
+    background = path.endswith(_BACKGROUND)
+    path = path.removesuffix(_BACKGROUND)
+    with fits.open(path) as hdul:
+        found = [i for i, hdu in enumerate(hdul) if hdu.name == "SPECTRUM"]
+        if background or len(found) > 1:
+            found = [i for i in found if (hdul[i].header.get("HDUCLAS2") == "BKG") == background]
+        if len(found) != 1:
+            kind = "background" if background else "source"
+            raise ValueError(f"{path} holds {len(found)} {kind} spectra (SPECTRUM extensions).")
+        return path, found[0], hdul[found[0]].header
 
 
-def _rmf_matrix_unit(matrix, *, complete=False):
-    """Return the stored MATRIX unit scale and whether it includes collecting area.
-
-    Redistribution probabilities are dimensionless. A complete RSP can instead
-    store an area-valued matrix; convert that area to cm² before factorization.
-    Unclassified legacy columns without units retain their numeric convention.
-    For redistribution-only responses, warn and ignore unknown unit labels or
-    count/photon ratios. Complete responses need unambiguous area conventions.
-    """
-    unit = getattr(matrix, "unit", None)
-    if unit is None:
-        return 1.0, False
-    unit = u.Unit(unit)
-    if isinstance(unit, u.UnrecognizedUnit):
-        if complete:
-            raise ValueError(
-                "RMF MATRIX units of a complete (HDUCLAS3=FULL) response must "
-                "be dimensionless or an effective area such as cm2."
-            )
-    else:
-        if unit.is_equivalent(u.cm**2):
-            return unit.to(u.cm**2), True
-        if unit.is_equivalent(u.dimensionless_unscaled):
-            return unit.to(u.dimensionless_unscaled), False
-        if complete or not unit.is_equivalent(u.ct / u.ph):
-            raise ValueError(
-                "RMF MATRIX units must be dimensionless or an effective area such as cm2."
-            )
-    warnings.warn(
-        f"Ignoring RMF MATRIX unit {unit!s}; OGIP defines redistribution MATRIX as unitless.",
-        stacklevel=3,
-    )
-    return 1.0, False
-
-
-def _cxc_dimensionless_rmf(header, stored_unit):
-    """Identify the documented Chandra ACIS redistribution ``au`` convention.
-
-    CXC's source-catalog product documentation labels the dimensionless ACIS
-    REDIST matrix ``au``. Interpret that exact context only; an ``au`` unit on
-    another instrument or a complete-area response is not silently discarded.
-    """
-    expected = {
-        "TELESCOP": "CHANDRA",
-        "INSTRUME": "ACIS",
-        "HDUCLASS": "OGIP",
-        "HDUCLAS1": "RESPONSE",
-        "HDUCLAS2": "RSP_MATRIX",
-        "HDUCLAS3": "REDIST",
-    }
-    return stored_unit == "au" and all(
-        str(header.get(key, "")).strip().upper() == value for key, value in expected.items()
-    )
-
-
-def _active_rmf_row(f_chan, n_chan, matrix, *, row, group_count, n_detector, scale):
-    """Decode declared groups and weights before mapping a photon row to detectors.
-
-    Only N_GRP groups and their summed N_CHAN weights are calibration data.
-    Ignore all other fixed-width padding, preserve masks until active values are
-    selected, and convert area units before response thresholding or assembly.
-    """
-    raw_starts = np.asanyarray(f_chan[row]).reshape(-1)
-    raw_widths = np.asanyarray(n_chan[row]).reshape(-1)
-    if min(raw_starts.size, raw_widths.size) < group_count:
-        raise ValueError(f"RMF row {row} group arrays are shorter than N_GRP.")
-    starts = _rmf_integer_vector(raw_starts[:group_count], name=f"RMF row {row} F_CHAN")
-    widths = _rmf_integer_vector(raw_widths[:group_count], name=f"RMF row {row} N_CHAN")
-    if np.any(widths <= 0) or np.any(widths > n_detector):
-        raise ValueError(f"RMF row {row} N_CHAN must be positive and fit within EBOUNDS.")
-    total = sum(int(width) for width in widths)
-    row_values = np.asanyarray(matrix[row]).reshape(-1)
-    if row_values.size < total:
-        raise ValueError(f"RMF row {row} has fewer MATRIX values than its active N_CHAN sum.")
-    row_values = nonnegative_values(row_values[:total], name=f"RMF row {row} MATRIX values")
-    if scale != 1:
-        row_values = row_values.astype(np.float64) * scale
-        nonnegative_values(row_values, name=f"RMF row {row} converted MATRIX values")
-    return starts, widths, row_values
-
-
-def _compressed_rmf_matrix(n_grp, f_chan, n_chan, matrix, channels, *, threshold, scale):
-    """Expand active OGIP groups into a sparse detector-by-photon response.
-
-    N_GRP and N_CHAN identify active elements; fixed-width padding is ignored.
-    A group spans contiguous *channel numbers*, so an undeclared label in that
-    interval is an invalid calibration and cannot be skipped or clipped. The
-    result stays sparse, including rows with N_GRP=0 and a completely empty RMF.
-    Weights are converted to canonical units before keeping values strictly
-    above ``threshold``. No column normalization is applied.
-    """
-    n_energy, n_detector = len(n_grp), len(channels)
-    if any(len(column) != n_energy for column in (f_chan, n_chan, matrix)):
-        raise ValueError("RMF compressed columns must have one row per photon-energy bin.")
-    if not np.isfinite(threshold) or threshold < 0:
-        raise ValueError("RMF low_threshold must be finite and nonnegative.")
-    detector_indices, energy_indices, weights = [], [], []
-    for row, group_count in enumerate(n_grp):
-        if group_count < 0:
-            raise ValueError(f"RMF row {row} N_GRP must be nonnegative.")
-        if group_count == 0:
-            continue
-        starts, widths, row_values = _active_rmf_row(
-            f_chan,
-            n_chan,
-            matrix,
-            row=row,
-            group_count=group_count,
-            n_detector=n_detector,
-            scale=scale,
-        )
-        used = np.zeros(n_detector, dtype=bool)
-        offset = 0
-        for start, width in zip(starts, widths):
-            start, width = int(start), int(width)
-            end = start + width - 1
-            if start < int(channels[0]) or end > int(channels[-1]):
-                raise ValueError(f"RMF row {row} contains channel labels absent from EBOUNDS.")
-            labels = np.arange(width, dtype=np.int64) + start
-            positions = np.searchsorted(channels, labels)
-            if not np.array_equal(channels[positions], labels):
-                raise ValueError(f"RMF row {row} contains channel labels absent from EBOUNDS.")
-            if np.any(used[positions]):
-                raise ValueError(f"RMF row {row} has overlapping channel groups.")
-            used[positions] = True
-            values = row_values[offset : offset + width]
-            keep = values > threshold
-            detector_indices.append(positions[keep])
-            energy_indices.append(np.full(np.count_nonzero(keep), row, dtype=np.int64))
-            weights.append(values[keep])
-            offset += width
-    if not weights:
-        return sparse.COO(
-            np.empty((2, 0), dtype=np.int64), np.empty(0), shape=(n_detector, n_energy)
-        )
-    return sparse.COO(
-        np.stack((np.concatenate(detector_indices), np.concatenate(energy_indices))),
-        np.concatenate(weights),
-        shape=(n_detector, n_energy),
-    )
+def _positive_exposure(exposure) -> float:
+    exposure = float(exposure)
+    if not np.isfinite(exposure) or exposure <= 0:
+        raise ValueError(f"The exposure must be a positive time in seconds, not {exposure}.")
+    return exposure
 
 
 class DataPHA:
     r"""
-    Store a Type-I OGIP spectrum and its detector-channel metadata.
-
-    Use this container when reading a PHA file or constructing the equivalent
-    input for an Observation. ``counts`` contains raw nonnegative integer events,
-    and ``channel`` contains increasing, unique detector labels, not array offsets.
-    ``exposure`` is in seconds; explicit time Quantities are converted.
-
-    ``grouping`` uses the OGIP codes: 1 starts a group, -1 continues the previous
-    group, and 0 marks an ungrouped channel. Omitting it leaves channels separate.
-    The stored ``grouping`` is a sparse boolean matrix with grouped channels as
-    rows and raw detector channels as columns. ``quality`` defaults to zero
-    (usable); flags are retained here and applied when constructing a fit's
-    observation configuration.
-
-    ``backscal`` and ``areascal`` accept scalars or one value per channel.
-    BACKSCAL describes the extraction-region scale; AREASCAL scales the source
-    response. Source/background exposure and scaling ratios are combined by
-    ``Observation.from_ogip_container`` when both spectra are available.
-    Associated filenames and classification ``flags`` are retained as metadata.
-
+    Class to handle PHA data defined with OGIP standards.
     ??? info "References"
         * [The OGIP standard PHA file format](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/node5.html)
     """
 
     def __init__(
         self,
-        channel,
         counts,
         exposure,
         grouping=None,
         quality=None,
-        backfile=None,
-        respfile=None,
-        ancrfile=None,
         backscal=1.0,
         areascal=1.0,
-        flags=None,
+        net=False,
     ):
-        self.counts = poisson_counts(counts, name="PHA counts")
-        self.channel = detector_channels(
-            channel, size=len(self.counts), name="PHA channel identifiers"
-        )
-        self.exposure = exposure_seconds(exposure, name="PHA exposure")
+        #: Counts per channel, as read (floats).
+        self.counts = np.asarray(counts, dtype=np.float64)
+        #: Exposure time, in s.
+        self.exposure = _positive_exposure(exposure)
+        n = self.counts.size
 
-        self.quality = channel_vector(
-            0 if quality is None else quality, len(self.counts), name="QUALITY", dtype=int
-        )
-        self.backfile = backfile
-        self.respfile = respfile
-        self.ancrfile = ancrfile
-        self.backscal = channel_vector(backscal, len(self.counts), name="BACKSCAL")
-        self.areascal = channel_vector(areascal, len(self.counts), name="AREASCAL")
-        self.flags = [] if flags is None else list(flags)
+        self.quality = np.zeros(n, dtype=int) if quality is None else np.asarray(quality, dtype=int)
+        self.backscal = np.asarray(backscal, dtype=float)
+        self.areascal = np.asarray(areascal, dtype=float)
+        #: Whether the background was subtracted from the counts (``HDUCLAS2 = 'NET'``).
+        self.net = net
 
-        if grouping is not None:
-            grouping = np.asarray(require_unmasked(grouping, name="GROUPING"))
-            if grouping.shape != self.counts.shape or not np.isin(grouping, [-1, 0, 1]).all():
-                raise ValueError("GROUPING must contain one of -1, 0 or 1 per channel.")
-            if grouping[0] == -1:
-                raise ValueError("GROUPING begins with -1 before any group starts.")
-            # Zero denotes an ungrouped channel; it must not disappear or get
-            # appended to the preceding bin when mixed with grouped channels.
-            rows = np.cumsum(grouping != -1) - 1
-            grp_matrix = sparse.COO(
-                np.stack((rows, np.arange(len(channel)))),
-                np.ones(len(channel), dtype=bool),
-                shape=(int(rows[-1]) + 1, len(channel)),
-                fill_value=0,
-            )
-
-        else:
-            # Identity matrix case, use sparse for efficiency
-            grp_matrix = sparse.eye(len(channel), format="coo", dtype=bool)
-
-        self.grouping = grp_matrix
+        # GROUPING is -1 on a channel that continues the group of the previous one; any
+        # other value opens a group (1, or 0 for "no grouping": a group of its own).
+        # Channels before the first group belong to none.
+        is_start = np.ones(n, dtype=bool) if grouping is None else np.asarray(grouping) != -1
+        group = np.cumsum(is_start) - 1
+        cols = np.flatnonzero(group >= 0)
+        #: Grouping matrix (n_groups, n_channels): channel ``j`` belongs to group ``i``.
+        self.grouping = scipy.sparse.coo_array(
+            (np.ones(cols.size, dtype=bool), (group[cols], cols)),
+            shape=(np.count_nonzero(is_start), n),
+        ).tocsr()
 
     @classmethod
     def from_file(cls, pha_file: str | os.PathLike):
@@ -287,79 +156,69 @@ class DataPHA:
         Load the data from a PHA file.
 
         Parameters:
-            pha_file: The PHA file path.
+            pha_file: The PHA file path; ``<file>[BKG]`` reads the background spectrum
+                stored in the file (``HDUCLAS2 = 'BKG'``), as in a Chandra Source Catalog
+                pha3 file.
         """
 
-        data = QTable.read(pha_file, "SPECTRUM")
-        header = fits.getheader(pha_file, "SPECTRUM")
-        flags = []
+        path, index, header = _spectrum_extension(pha_file)
+        data = Table.read(path, hdu=index)
 
         _reject_unsupported_hduclas(header, "HDUCLAS3", "RATE")
         _reject_unsupported_hduclas(header, "HDUCLAS4", "TYPE:II")
 
-        if "GROUPING" in data.colnames:
-            grouping = data["GROUPING"]
-        elif header.get("GROUPING") == 0:
-            grouping = None
-        else:
-            raise ValueError("No grouping column found in the PHA file.")
-
-        if "QUALITY" in data.colnames:
-            quality = data["QUALITY"]
-        elif header.get("QUALITY") == 0:
-            quality = np.zeros(len(data["CHANNEL"]), dtype=bool)
-        else:
-            raise ValueError("No QUALITY column found in the PHA file.")
+        grouping = _column_or_none(header, data, "GROUPING")
+        quality = _column_or_none(header, data, "QUALITY")
 
         backscal = _from_header_or_column(header, data, "BACKSCAL")
+        backscal = np.where(backscal == 0, 1.0, backscal)
+
         areascal = _from_header_or_column(header, data, "AREASCAL")
 
-        if header.get("HDUCLAS2") == "NET":
-            flags.append("NET")
-        # Error estimates (e.g. CIAO's Gehrels errors) do not change raw event
-        # counts. Warn that this likelihood ignores the supplied error model.
+        net = header.get("HDUCLAS2") == "NET"
+
+        # Errors computed by a pipeline (CIAO's Gehrels errors, POISSERR = F) are not used:
+        # the likelihood is Poisson on the counts.
         if header.get("POISSERR") is False or (
             "STAT_ERR" in data.colnames and header.get("POISSERR") is not True
         ):
             warnings.warn(
-                "The PHA file specifies supplied statistical errors or POISSERR=False. "
-                "The Poisson likelihood ignores these error settings and uses the event counts; "
-                "supply raw, unsubtracted counts for fitting.",
+                f"{path}: the Poisson likelihood ignores the statistical errors the file "
+                "supplies (STAT_ERR, POISSERR = F) and uses its counts.",
                 UserWarning,
                 stacklevel=2,
             )
 
-        kwargs = {
-            "grouping": grouping,
-            "quality": quality,
-            "backfile": header.get("BACKFILE"),
-            "respfile": header.get("RESPFILE"),
-            "ancrfile": header.get("ANCRFILE"),
-            "backscal": backscal,
-            "areascal": areascal,
-            "flags": flags,
-        }
-
         if "COUNTS" in data.colnames:
             counts = data["COUNTS"]
         elif "RATE" in data.colnames:
-            rate = quantity_values(data["RATE"], u.ct / u.s, name="PHA RATE")
-            counts = rate * exposure_seconds(header["EXPOSURE"], name="PHA exposure")
+            rate = data["RATE"]
+            counts = np.asarray(rate, dtype=np.float64) * header["EXPOSURE"]
+            # A stored rate is off by up to eps / 2 of its value: in single precision, more
+            # than 1e-3 count from ~1e4 counts per channel.
+            tolerance = 1e-3 + 4 * np.finfo(rate.dtype).eps * np.abs(counts)
+            if not net and not np.allclose(counts, np.rint(counts), rtol=0, atol=tolerance):
+                raise ValueError(
+                    f"{pha_file}: RATE * EXPOSURE is not a whole number of counts (a "
+                    "background-subtracted spectrum?); the Poisson likelihood needs counts."
+                )
         else:
             raise ValueError("No COUNTS or RATE column found in the PHA file.")
 
-        return cls(data["CHANNEL"], counts, header["EXPOSURE"], **kwargs)
+        return cls(
+            counts,
+            header["EXPOSURE"],
+            grouping=grouping,
+            quality=quality,
+            backscal=backscal,
+            areascal=areascal,
+            net=net,
+        )
 
 
 class DataARF:
     r"""
-    Store an OGIP effective-area curve on the incident photon-energy grid.
-
-    Pair this container with a redistribution-only RMF to construct an Instrument.
-    ``energ_lo`` and ``energ_hi`` contain one lower and upper edge per photon bin
-    in keV; ``specresp`` contains the corresponding effective areas in cm².
-    Explicit units are converted to these defaults. Bins must be ordered and
-    nonoverlapping apart from storage roundoff; zero effective area is valid.
+    Class to handle ARF data defined with OGIP standards.
 
     ??? info "References"
         * [The Calibration Requirements for Spectral Analysis (Definition of RMF and ARF file formats)](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/docs/memos/cal_gen_92_002/cal_gen_92_002.html)
@@ -367,17 +226,11 @@ class DataARF:
     """
 
     def __init__(self, energ_lo, energ_hi, specresp):
-        self.energ_lo, self.energ_hi = energy_bins(
-            quantity_values(energ_lo, u.keV, name="ARF ENERG_LO"),
-            quantity_values(energ_hi, u.keV, name="ARF ENERG_HI"),
-            name="ARF energies",
-            roundoff_dtype=np.result_type(np.asarray(energ_lo), np.asarray(energ_hi)),
-        )
-        self.specresp = nonnegative_values(
-            quantity_values(specresp, u.cm**2, name="ARF SPECRESP"),
-            name="ARF SPECRESP",
-            size=len(self.energ_lo),
-        )
+        #: Energy bins of the area, in keV (those of the RMF).
+        self.energ_lo = _values(energ_lo, u.keV)
+        self.energ_hi = _values(energ_hi, u.keV)
+        #: Effective area per energy bin, in cm².
+        self.specresp = _values(specresp, u.cm**2)
 
     @classmethod
     def from_file(cls, arf_file: str | os.PathLike):
@@ -387,39 +240,13 @@ class DataARF:
         Parameters:
             arf_file: The ARF file path.
         """
-
-        arf_table = QTable.read(arf_file)
-
-        return cls(
-            arf_table["ENERG_LO"],
-            arf_table["ENERG_HI"],
-            arf_table["SPECRESP"],
-        )
+        table = Table.read(arf_file)
+        return cls(table["ENERG_LO"], table["ENERG_HI"], table["SPECRESP"])
 
 
 class DataRMF:
     r"""
-    Decode an OGIP redistribution matrix or complete response for detector folding.
-
-    Input rows describe incident photon-energy bins between ``energ_lo`` and
-    ``energ_hi``. For each row, ``n_grp`` declares the active groups, ``f_chan``
-    gives their first detector labels, and ``n_chan`` gives their widths.
-    ``matrix`` holds the concatenated weights for those groups. Unused padding
-    is ignored. Groups map to the actual ``channel`` labels, which must be
-    increasing and unique; labels need not start at zero or be gap-free.
-
-    ``e_min`` and ``e_max`` give nominal detector bounds in channel-label order;
-    that order need not follow increasing energy. All energy arrays default to
-    keV, and explicit units are converted. Redistribution weights are
-    dimensionless; area-valued complete responses are converted to cm².
-    ``includes_effective_area`` also identifies a unitless complete response
-    whose weights already use cm², preventing a second ARF from being applied.
-
-    The decoded ``sparse_matrix`` has shape ``(n_detector_channels, n_photon_bins)``.
-    Weights at or below ``low_threshold`` are omitted after unit conversion;
-    remaining columns are not renormalized. The default threshold retains all
-    positive weights. Use ``sparse_matrix`` for large calibration responses.
-
+    Class to handle RMF data defined with OGIP standards.
     ??? info "References"
         * [The Calibration Requirements for Spectral Analysis (Definition of RMF and ARF file formats)](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/docs/memos/cal_gen_92_002/cal_gen_92_002.html)
         * [The Calibration Requirements for Spectral Analysis Addendum: Changes log](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/docs/memos/cal_gen_92_002a/cal_gen_92_002a.html)
@@ -436,114 +263,90 @@ class DataRMF:
         channel,
         e_min,
         e_max,
-        low_threshold=0.0,
         *,
-        includes_effective_area=False,
+        includes_area: bool = False,
     ):
-        self.energ_lo, self.energ_hi = energy_bins(
-            quantity_values(energ_lo, u.keV, name="RMF ENERG_LO"),
-            quantity_values(energ_hi, u.keV, name="RMF ENERG_HI"),
-            name="RMF energies",
-            roundoff_dtype=np.result_type(np.asarray(energ_lo), np.asarray(energ_hi)),
-        )
-        if np.shape(n_grp) != self.energ_lo.shape:
-            raise ValueError("RMF N_GRP must have one value per photon-energy bin.")
-        self.n_grp = _rmf_integer_vector(n_grp, name="RMF N_GRP")
-        self.f_chan = f_chan
-        self.n_chan = n_chan
-        self.matrix_entry = matrix
-        self.e_min, self.e_max = energy_bins(
-            quantity_values(e_min, u.keV, name="EBOUNDS E_MIN"),
-            quantity_values(e_max, u.keV, name="EBOUNDS E_MAX"),
-            name="EBOUNDS energies",
-            roundoff_dtype=np.result_type(np.asarray(e_min), np.asarray(e_max)),
-            ordered=False,
-        )
-        self.channel = detector_channels(
-            channel, size=len(self.e_min), name="RMF EBOUNDS channel identifiers"
-        )
-        scale, area_unit = _rmf_matrix_unit(matrix, complete=includes_effective_area)
-        self.matrix_unit_original = str(matrix.unit) if getattr(matrix, "unit", None) else None
-        self.compatibility_notes = ()
-        self.includes_effective_area = bool(includes_effective_area or area_unit)
-        self.sparse_matrix = _compressed_rmf_matrix(
-            self.n_grp,
-            self.f_chan,
-            self.n_chan,
-            self.matrix_entry,
-            self.channel,
-            threshold=low_threshold,
-            scale=scale,
-        )
+        #: Photon energy bins, in keV, one per row of the MATRIX extension.
+        self.energ_lo = _values(energ_lo, u.keV)
+        self.energ_hi = _values(energ_hi, u.keV)
 
-    @property
-    def matrix(self):
-        """Materialize a dense detector-by-photon array for inspection or small responses."""
-        return np.asarray(self.sparse_matrix.todense())
+        #: Detector channels: their numbers and energy bounds, in keV, in the order of
+        #: EBOUNDS (not always increasing in energy: gratings number by wavelength).
+        self.channel = np.asarray(channel, dtype=np.int64)
+        self.e_min = _values(e_min, u.keV)
+        self.e_max = _values(e_max, u.keV)
+
+        scale = _area_factor(matrix)
+        #: Whether the matrix includes the effective area (an RSP): ``HDUCLAS3 = 'FULL'``,
+        #: or a MATRIX column in units of area, converted to cm².
+        self.includes_area = bool(includes_area or scale is not None)
+
+        # Row i holds its first N_GRP groups of channels, group j covering N_CHAN[j]
+        # channels from the channel numbered F_CHAN[j], and their MATRIX elements in the
+        # same order. Channels are numbered as in EBOUNDS, which need not start at 0 (or 1)
+        # nor be contiguous; anything past the N_GRP groups is padding.
+        rows, numbers, data = [], [], []
+        for i, groups in enumerate(np.asarray(n_grp, dtype=np.int64)):
+            first = np.atleast_1d(f_chan[i])[:groups].astype(np.int64)
+            width = np.atleast_1d(n_chan[i])[:groups].astype(np.int64)
+            row = [np.arange(f, f + n) for f, n in zip(first, width)]
+            row = np.concatenate(row) if row else np.empty(0, dtype=np.int64)
+            values = np.atleast_1d(matrix[i])[: row.size]
+            if values.size < row.size:
+                raise ValueError(
+                    f"Row {i} of the MATRIX extension holds {values.size} values for the "
+                    f"{row.size} channels of its groups."
+                )
+            rows.append(np.full(row.size, i))
+            numbers.append(row)
+            data.append(values)
+        rows, numbers, data = map(np.concatenate, (rows, numbers, data))
+        cols = _positions(self.channel, numbers)
+        if scale is not None and scale != 1:
+            data = data * scale
+
+        # Some files list zero elements (3.9 million in NICER's): keep the positive ones.
+        keep = data > 0
+        coo = scipy.sparse.coo_array(
+            (data[keep], (rows[keep], cols[keep])), shape=(self.energ_lo.size, self.channel.size)
+        )
+        #: Redistribution matrix (n_channels, n_energies), as read (float32 for most files).
+        self.sparse_matrix = coo.T.tocsr()
 
     @classmethod
     def from_file(cls, rmf_file: str | os.PathLike):
         """
-        Load one OGIP response matrix, preserving actual EBOUNDS channel labels.
-
-        Fixed and variable-length compressed rows are supported, including zero
-        groups. Files containing multiple MATRIX extensions currently raise an
-        error because silently choosing one would discard part of the response.
+        Load the data from an RMF (or RSP) file: its MATRIX (or SPECRESP MATRIX) extension
+        and its EBOUNDS, one of each.
 
         Parameters:
             rmf_file: The RMF file path.
         """
-        with fits.open(rmf_file) as hdus:
-            matrix_extensions = [
-                index for index, hdu in enumerate(hdus) if hdu.name in ("MATRIX", "SPECRESP MATRIX")
+        with fits.open(rmf_file) as hdul:
+            matrices = [
+                i for i, hdu in enumerate(hdul) if hdu.name in ("MATRIX", "SPECRESP MATRIX")
             ]
-            ebounds_extensions = [index for index, hdu in enumerate(hdus) if hdu.name == "EBOUNDS"]
-            if not matrix_extensions:
-                raise ValueError("No MATRIX or SPECRESP MATRIX extension found in the RMF file.")
-            if len(matrix_extensions) > 1:
-                raise ValueError(
-                    "RMF files with multiple MATRIX extensions are not yet supported. "
-                    "Supply a scientifically combined single-matrix response; selecting the "
-                    "first extension would discard calibration components."
-                )
-            if len(ebounds_extensions) != 1:
-                raise ValueError("The RMF must contain exactly one EBOUNDS extension.")
-            matrix_extension, ebounds_extension = matrix_extensions[0], ebounds_extensions[0]
-            matrix_header = hdus[matrix_extension].header.copy()
-            stored_unit = hdus[matrix_extension].columns["MATRIX"].unit
-            includes_area = str(matrix_header.get("HDUCLAS3", "")).strip().upper() == "FULL"
-        # Table retains variable-length MATRIX units without trying to coerce
-        # its ragged object column into a homogeneous Quantity. Conversion is
-        # explicit in the constructor for both fixed and variable row storage.
-        cxc_convention = _cxc_dimensionless_rmf(matrix_header, stored_unit)
-        matrix_table = Table.read(
-            rmf_file, matrix_extension, unit_parse_strict="silent" if cxc_convention else "warn"
-        )
-        ebounds_table = Table.read(rmf_file, ebounds_extension)
-        matrix_values = matrix_table["MATRIX"]
-        compatibility_notes = ()
-        if cxc_convention:
-            # Copy metadata only: values and original FITS bytes stay unchanged.
-            matrix_values = matrix_values.copy(copy_data=False)
-            matrix_values.unit = None
-            compatibility_notes = (
-                "Interpreted MATRIX unit 'au' as dimensionless for the documented "
-                "CHANDRA/ACIS OGIP REDIST convention; source: "
-                "https://cxc.cfa.harvard.edu/csc1/data_products/usage/",
-            )
+            ebounds = [i for i, hdu in enumerate(hdul) if hdu.name == "EBOUNDS"]
+            for found, kind in ((matrices, "MATRIX"), (ebounds, "EBOUNDS")):
+                if len(found) != 1:
+                    raise ValueError(
+                        f"{rmf_file} holds {len(found)} {kind} extensions; a response file "
+                        "needs exactly one."
+                    )
+            full = hdul[matrices[0]].header.get("HDUCLAS3") == "FULL"
 
-        result = cls(
-            matrix_table["ENERG_LO"],
-            matrix_table["ENERG_HI"],
-            matrix_table["N_GRP"],
-            matrix_table["F_CHAN"],
-            matrix_table["N_CHAN"],
-            matrix_values,
-            ebounds_table["CHANNEL"],
-            ebounds_table["E_MIN"],
-            ebounds_table["E_MAX"],
-            includes_effective_area=includes_area,
+        matrix = Table.read(rmf_file, hdu=matrices[0])
+        bounds = Table.read(rmf_file, hdu=ebounds[0])
+
+        return cls(
+            matrix["ENERG_LO"],
+            matrix["ENERG_HI"],
+            matrix["N_GRP"],
+            matrix["F_CHAN"],
+            matrix["N_CHAN"],
+            matrix["MATRIX"],
+            bounds["CHANNEL"],
+            bounds["E_MIN"],
+            bounds["E_MAX"],
+            includes_area=full,
         )
-        result.matrix_unit_original = stored_unit
-        result.compatibility_notes = compatibility_notes
-        return result

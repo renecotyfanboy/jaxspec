@@ -10,9 +10,17 @@ window.MathJax = {
   options: {
     ignoreHtmlClass: ".*|",
     processHtmlClass: "arithmatex"
-  }
+  },
+  // Every page is typeset below, the first one included.
+  startup: {typeset: false}
 };
 
+// MathJax is still loading its extensions when the first page is shown: wait for it.
 document$.subscribe(() => {
-  MathJax.typesetPromise()
-})
+  MathJax.startup.promise.then(() => {
+    MathJax.startup.output.clearCache();
+    MathJax.typesetClear();
+    MathJax.texReset();
+    return MathJax.typesetPromise();
+  });
+});
