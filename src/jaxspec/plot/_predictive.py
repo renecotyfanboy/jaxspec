@@ -17,9 +17,9 @@ import astropy.units as u
 import jax
 import numpy as np
 
-from ..forward.evaluate import paths_into
-from ..forward.observation import Observation
-from ..model.abc import _BATCH, SpectralModel
+from ..forward.observation import BackgroundScale, Observation
+from ..graph.walk import labels, path_of
+from ..model.spectral import _BATCH
 from ._bins import YType, _display_bins
 from ._draw import (
     _RESIDUAL_LABELS,
@@ -49,50 +49,35 @@ if TYPE_CHECKING:
 # --- what reaches an observation ------------------------------------------------------
 
 
-def _chains(model: Model, obs: Observation) -> dict[str, list]:
-    """The nodes each contribution into ``obs`` comes from, by the label it has in
-    ``model.forward(components=True)``: the background observations it goes through, then
-    its source, a spectral model or counts."""
-    chains = {}
-    for label, (source, *_) in paths_into(model.graph, obs):
-        if isinstance(source, Observation):
-            for sub, chain in _chains(model, source).items():
-                chains[f"{label}/{sub}"] = [source, *chain]
-        else:
-            chains[label] = [source]
-    return chains
-
-
 def _parts(model: Model, name: str) -> tuple[dict, dict, list]:
     """What the curves of ``name`` can be made of.
 
     Returns ``(names, components, background)``: the names a curve can be asked by, each
     with its parts; the additive components of the spectral models reaching ``name``
-    directly, by their default label; and the parts of its backgrounds. A part is
-    ``(contribution label, branch)``, the branch ``None`` for counts.
+    directly, by their default label; and the parts of its backgrounds. A part is the
+    label of a contribution, as in ``model.forward(components=True)``. A contribution is
+    a background when it goes through a `BackgroundScale`.
     """
     names: dict[str, list] = {}
     components: dict[str, list] = {}
     background = []
-    chains = _chains(model, model.observations[name])
-    direct = {model.name(c[0]) for c in chains.values() if isinstance(c[0], SpectralModel)}
-    for label, chain in chains.items():
-        source = chain[-1]
-        spectral = isinstance(source, SpectralModel)
-        additives = dict(source._iter_branches()) if spectral else {None: None}
-        parts = [(label, branch) for branch in additives]
-        for node in chain:
-            names.setdefault(model.name(node), []).extend(parts)
-        if spectral:
-            for part in parts:
-                additive = additives[part[1]]
-                for key in {f"{model.name(source)}.{additive}", f"{model.name(source)}.{part[1]}"}:
-                    names.setdefault(key, []).append(part)
-                if isinstance(chain[0], SpectralModel):
-                    shown = f"{additive} ({model.name(source)})" if len(direct) > 1 else additive
-                    components.setdefault(shown, []).append(part)
-        if not isinstance(chain[0], SpectralModel):
-            background += parts
+    observation = model.observations[name]
+    paths = {label: path_of(model.graph, label) for label in labels(model.graph)}
+    paths = {label: path for label, path in paths.items() if path[-1] is observation}
+    direct = {
+        path[0].name.split(".")[0]
+        for path in paths.values()
+        if not any(isinstance(node, BackgroundScale) for node in path)
+    }
+    for label, path in paths.items():
+        source, component = path[0].name.split(".", 1)
+        for key in (source, path[0].name):
+            names.setdefault(key, []).append(label)
+        if any(isinstance(node, BackgroundScale) for node in path):
+            background.append(label)
+        else:
+            shown = f"{component} ({source})" if len(direct) > 1 else component
+            components.setdefault(shown, []).append(label)
     # An observation of a background alone has no background to show apart.
     return names, components, background if direct else []
 
@@ -130,10 +115,9 @@ def _unknown(key: str, names, where: str) -> ValueError:
 
 def _expected_counts(result: FitResult, name: str) -> dict:
     """The expected counts in ``name`` of each of its contributions, for every posterior
-    draw: ``{label: {branch: (draws, groups)}}``, or ``(draws, groups)`` for counts."""
+    draw: ``{label: (draws, groups)}``."""
     model = result.model
-    free = set(model.parameters.free)  # forward takes the fixed rows and computes the links
-    values = {k: v for k, v in result._draws(links=False).items() if k in free}
+    values = result._draws()  # the parameters as fitted, fixed ones included
 
     # Compiled once per observation; the others are left out of it.
     def expected_counts(values, arrays):
@@ -142,13 +126,12 @@ def _expected_counts(result: FitResult, name: str) -> dict:
 
         return jax.lax.map(one, values, batch_size=_BATCH)
 
-    return jax.tree.map(np.asarray, model._jit(expected_counts, key=name)(values, model.arrays))
+    counts = model._jit(expected_counts, key=name)(values, model.arrays)
+    return {label: np.asarray(value) for label, value in counts.items()}
 
 
 def _sum_parts(expected: dict, parts: list) -> np.ndarray:
-    return sum(
-        expected[label] if branch is None else expected[label][branch] for label, branch in parts
-    )
+    return sum(expected[label] for label in parts)
 
 
 # --- posterior predictive -------------------------------------------------------------
@@ -157,7 +140,7 @@ def _sum_parts(expected: dict, parts: list) -> np.ndarray:
 def _observation_name(result: FitResult, observation) -> str:
     names = list(result.observations)
     if isinstance(observation, Observation):
-        return result.model.name(observation)
+        return observation.name
     if observation is None:
         if len(names) != 1:
             raise ValueError(f"The model has several observations {names}: pass observation=...")

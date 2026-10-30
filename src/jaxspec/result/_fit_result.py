@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Literal
 import arviz as az
 import astropy.cosmology.units as cu
 import astropy.units as u
-import jax
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -17,7 +16,7 @@ from chainconsumer import Chain, ChainConsumer, PlotConfig
 from jax.typing import ArrayLike
 from scipy.special import gammaln, xlogy
 
-from ..model.abc import integrate
+from ..model.spectral import integrate
 from ..plot import _corner, _predictive
 from ..plot._bins import YType
 
@@ -45,6 +44,13 @@ class FitResult:
         self.model = model
         self.inference_data = inference_data
         self.observations = model.observations
+        # The parameters as they were fitted: what is free, and the value of what is fixed,
+        # kept here since a Param can be set again later.
+        self._parameters = dict(model.parameters)
+        self._free = [name for name, p in self._parameters.items() if p.prior is not None]
+        self._fixed = {
+            name: np.array(p.value) for name, p in self._parameters.items() if p.prior is None
+        }
 
     @property
     def converged(self) -> bool:
@@ -58,27 +64,21 @@ class FitResult:
         return bool((rhat.to_array() < 1.01).all())
 
     def _varying(self) -> list[str]:
-        """The posterior variables but those that cannot vary: parameters fixed or linked
-        to fixed ones only, and quantities derived from such parameters alone, those of one
-        component (``derived.<model>.<component>.<name>``) or of a whole spectral model."""
-        table = self.model.parameters
-        aliases, rows = table.aliases, set(table.constant)
-        constant = {name for name, canonical in aliases.items() if canonical in rows}
-        models = self.model._spectral_models
+        """The posterior variables but those that cannot vary: fixed parameters, and
+        quantities derived from fixed parameters alone, those of one component
+        (``derived.<model>.<component>.<name>``) or of a whole spectral model."""
+        free = {self._parameters[name] for name in self._free}
+        models = self.model.spectral_models
 
         def varies(name):
-            if name in aliases:
-                return name not in constant
+            if name in self._parameters:
+                return name in self._free
             parts = name.split(".")
             if parts[0] != "derived" or len(parts) < 3 or parts[1] not in models:
                 return True
             components = models[parts[1]].components
             chosen = [parts[2]] if parts[2] in components else list(components)
-            return any(
-                f"{parts[1]}.{c}.{local}" not in constant
-                for c in chosen
-                for local in components[c].params()
-            )
+            return any(p in free for c in chosen for p in components[c].parameters().values())
 
         return [name for name in self.inference_data.posterior if varies(name)]
 
@@ -88,20 +88,17 @@ class FitResult:
         The value of every parameter of the model for each draw, keyed by name
         (e.g. ``"src.powerlaw_1.alpha"``), with shape ``(chain, draw, *shape)``.
 
-        Free parameters come from the posterior, fixed ones are repeated, and linked ones
-        are computed from the others.
+        Free parameters come from the posterior, fixed ones are repeated.
         """
         posterior = self.inference_data.posterior
         leading = (posterior.sizes["chain"], posterior.sizes["draw"])
         return {k: v.reshape(leading + v.shape[1:]) for k, v in self._draws().items()}
 
-    def _draws(self, links: bool = True) -> dict[str, np.ndarray]:
+    def _draws(self) -> dict[str, np.ndarray]:
         """The value of every parameter for each draw, ``(chain * draw, *shape)``: free ones
-        from the posterior, fixed ones repeated and, with ``links``, linked ones computed."""
+        from the posterior, fixed ones repeated."""
         posterior = self.inference_data.posterior
-        table = self.model.parameters
-        free, linked = set(table.free), set(table.linked)
-        missing = sorted(free - set(posterior))
+        missing = sorted(set(self._free) - set(posterior))
         if missing:
             raise ValueError(
                 f"{missing} are free but not in the posterior. A NumPyro model of your own "
@@ -109,21 +106,16 @@ class FitResult:
                 "parameter, e.g. numpyro.deterministic(name, value)."
             )
         n = posterior.sizes["chain"] * posterior.sizes["draw"]
-        flat = {
+        return {
             name: np.reshape(posterior[name].values, (n, *posterior[name].shape[2:]))
-            if name in free
-            else np.broadcast_to(table[name].value, (n, *np.shape(table[name].value)))
-            for name in table.names
-            if name not in linked
+            if name in self._free
+            else np.broadcast_to(self._fixed[name], (n, *np.shape(self._fixed[name])))
+            for name in self._parameters
         }
-        if links and linked:
-            resolved = jax.vmap(table.resolve_links)(dict(flat))
-            flat |= {name: np.asarray(resolved[name]) for name in linked}
-        return {name: flat[name] for name in table.names if name in flat}
 
     def _spectral_model(self, name: str | None):
         """``(name, spectral model)`` for ``name``, or for the only spectral model."""
-        models = self.model._spectral_models
+        models = self.model.spectral_models
         if name is None:
             if len(models) != 1:
                 raise ValueError(
@@ -150,10 +142,9 @@ class FitResult:
     def _integrated(self, model, e_min, e_max, *, energy, n_points, n_grid):
         """``(name, flux)``: the name of the spectral model ``model`` (optional when there is
         only one), and its photon or energy flux over ``[e_min, e_max]`` for each draw, a
-        ``(chain, draw)`` Quantity evaluated from the value of every parameter, links
-        included."""
+        ``(chain, draw)`` Quantity evaluated from the value of every parameter."""
         name, spectral_model = self._spectral_model(model)
-        values = self.model.parameters.by_param(self._draws())
+        values = {self._parameters[name]: value for name, value in self._draws().items()}
         flux = integrate(
             spectral_model, e_min, e_max, values, energy=energy, n_points=n_points, n_grid=n_grid
         )
@@ -302,15 +293,14 @@ class FitResult:
     def to_chain(self, name: str) -> Chain:
         """
         Return a ChainConsumer Chain of the scalar posterior variables (sampled
-        parameters and ``derived.*`` quantities), one column per name. Linked parameters,
-        computed from others, and the quantities that cannot vary are left out.
+        parameters and ``derived.*`` quantities), one column per name. The quantities that
+        cannot vary are left out.
 
         Parameters:
             name: The name of the chain.
         """
-        linked = set(self.model.parameters.linked)
         posterior = self.inference_data.posterior
-        columns = [key for key in self._varying() if posterior[key].ndim == 2 and key not in linked]
+        columns = [key for key in self._varying() if posterior[key].ndim == 2]
         df = pd.DataFrame({key: posterior[key].values.reshape(-1) for key in columns})
         return Chain(samples=df, name=name)
 

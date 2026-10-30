@@ -83,7 +83,7 @@ class Fitter(ABC):
             if site not in likelihood and site not in posterior_samples
         }
         # A node name may start with "_" too: its parameters are not private.
-        parameters = set(self.model.parameters.names)
+        parameters = set(self.model.parameters)
         posterior_samples = {
             k: v for k, v in posterior_samples.items() if k in parameters or not k.startswith("_")
         }

@@ -1,4 +1,4 @@
-"""Observations: the observed counts, and the node where the paths of a graph end."""
+"""Observations: the observed counts, an output of the graph."""
 
 from __future__ import annotations
 
@@ -13,48 +13,54 @@ from numpy.typing import ArrayLike
 
 from ..data.ogip import DataPHA
 from ..data.util import data_path_finder, example_files
-from ..model import _display
-from ..model.instrument import Scale
-from ..model.node import Node
-from .grid import Channels
-from .response import Instrument, load_response
+from ..graph import _display
+from ..graph.node import DataNode, DiagonalNode, MatrixNode
+from ..graph.space import Channels
+from .response import Response, as_response, load_response
 
 
-class Observation(Node):
-    """Observed counts per channel, and one Poisson factor of the likelihood.
+class BackgroundScale(DiagonalNode):
+    """The ratio of the BACKSCAL of an observation to that of its background: what turns
+    the counts of a background model in its own region into counts in the observation.
+    A contribution through it is a background contribution."""
 
-    As a node, it sums what flows into it and groups it: inputs come per raw channel
-    (after the exposure) or already grouped (background counts). Only groups with a
-    good-quality channel, lying entirely inside ``band``, are kept; bad channels count
-    neither in the data nor in the model.
+    style = ("parallelogram", "#ececec")
+
+
+class Observation(DataNode):
+    """Observed counts per channel, grouped: an output of the graph, and one Poisson factor
+    of the likelihood.
+
+    Only the groups with a good-quality channel, lying entirely inside ``band``, are
+    kept; bad channels count neither in the data nor in the model. A path ending at an
+    observation goes through its exposure, the exposure time times AREASCAL, and its
+    grouping, from its channels to its groups.
 
     Parameters:
         counts: Counts per channel (rounded to whole numbers).
         channels: The detector channels of the response.
         exposure: Exposure time, in s.
         grouping: ``(n_groups, n_channels)`` matrix, one group per row (identity if
-            omitted).
+            omitted), or the grouping of another observation.
         quality: Quality flag per channel, 0 for good channels.
         backscal: Area scaling of the extraction region, per channel or scalar.
-        areascal: Area scaling of the response, per channel or scalar: it multiplies the
-            expected counts of the sources reaching the observation.
+        areascal: Area scaling of the response, per channel or scalar.
         band: Energy band ``(e_min, e_max)`` in keV the groups must lie within.
-        response: The [`Instrument`][jaxspec.forward.response.Instrument] that
-            ``Model.add`` uses by default, or its nodes ``(grid, arf, rmf)`` (``(grid, rmf)``
-            without ARF), which make an instrument named ``<name>_response``.
+        response: The response that ``Model.add`` uses: a `Response`, or its nodes
+            ``(arf, rmf)`` or ``(rmf,)``.
         background_file: The background file named in the header, if any
             (``<file>[BKG]`` for the background spectrum stored in the file itself).
+        name: The name of the observation, the name of its likelihood factor.
     """
 
-    counts: np.ndarray
-    channels: Channels
-    grouping: scipy.sparse.csr_array = eqx.field(repr=False)
-    groups: Channels = eqx.field(repr=False)
-    exposure: Scale
+    counts: np.ndarray = eqx.field(repr=False)
+    channels: Channels = eqx.field(static=True)
+    grouping: MatrixNode = eqx.field(repr=False)
+    exposure: DiagonalNode = eqx.field(repr=False)
     exposure_time: float = eqx.field(static=True, repr=False)
     backscal: np.ndarray = eqx.field(repr=False)
     areascal: np.ndarray = eqx.field(repr=False)
-    response: Instrument | None = eqx.field(repr=False)
+    response: Response | None = eqx.field(repr=False)
     background_file: str | None = eqx.field(static=True)
 
     def __init__(
@@ -63,53 +69,57 @@ class Observation(Node):
         channels: Channels,
         *,
         exposure: float,
-        grouping: scipy.sparse.sparray | None = None,
+        grouping=None,
         quality: ArrayLike | None = None,
         backscal: ArrayLike = 1.0,
         areascal: ArrayLike = 1.0,
         band: tuple[float, float] | None = None,
-        response: Instrument | tuple | None = None,
+        response=None,
         background_file: str | None = None,
-        name: str | None = None,
+        name: str = "obs",
     ):
         n = len(channels)
+        self.name, self.channels = name, channels
         self.counts = np.rint(np.asarray(counts, dtype=np.float64)).astype(np.int64)
         if self.counts.shape != (n,):
             raise ValueError(f"{self.counts.size} counts for {n} channels of the response.")
-        self.channels = channels
         good = np.ones(n, bool) if quality is None else np.asarray(quality) == 0
+        if isinstance(grouping, MatrixNode):
+            grouping = grouping.sparse
         grouping = scipy.sparse.eye_array(n, format="csr") if grouping is None else grouping
-        self.grouping, self.groups = _groups(grouping, good, channels, band)
+        matrix, self.space = _groups(grouping, good, channels, band)
+        self.grouping = MatrixNode(f"{name}_grouping", matrix, channels, self.space)
         self.exposure_time = float(exposure)
         if not np.isfinite(self.exposure_time) or self.exposure_time <= 0:
             raise ValueError(f"The exposure must be a positive time in seconds, not {exposure}.")
         self.backscal = np.broadcast_to(np.asarray(backscal, dtype=np.float64), (n,))
         self.areascal = np.broadcast_to(np.asarray(areascal, dtype=np.float64), (n,))
-        self.exposure = Scale(factor=self.exposure_time, name=name and f"{name}_exposure")
-        self.response = response if response is None else _instrument(response, name)
+        factor = _uniform(self.exposure_time * self.areascal)
+        space = None if np.ndim(factor) == 0 else channels
+        self.exposure = DiagonalNode(f"{name}_exposure", factor, space=space)
+        self.response = None if response is None else as_response(response)
         self.background_file = background_file
-        self.name = name
 
     @classmethod
     def from_file(
         cls,
         path: str | Path,
         *,
-        response: Instrument | tuple | None = None,
-        grouping: scipy.sparse.sparray | None = None,
+        response=None,
+        grouping=None,
         band: tuple[float, float] | None = None,
-        name: str | None = None,
+        name: str = "obs",
     ) -> Observation:
         """Read a PHA file; the response defaults to the files named in its header.
 
         Parameters:
             path: The PHA file; ``<file>[BKG]`` reads the background spectrum stored in
                 it (``HDUCLAS2 = 'BKG'``), as a Chandra Source Catalog pha3 file does.
-            response: An [`Instrument`][jaxspec.forward.response.Instrument], or its nodes
-                ``(grid, arf, rmf)`` or ``(grid, rmf)``, instead of the header's files.
-            grouping: A grouping matrix instead of the file's, e.g. the ``grouping`` of
-                another observation: spectra grouped alike through one response are folded
-                together.
+            response: A `Response`, or its nodes ``(arf, rmf)`` or ``(rmf,)``, instead of
+                the header's files, e.g. the response of the source of a background.
+            grouping: A grouping instead of the file's, e.g. the ``grouping`` of another
+                observation: observations grouped alike through one response share their
+                products in the fused graph.
             band: Energy band ``(e_min, e_max)`` in keV.
             name: The name of the observation.
         """
@@ -124,9 +134,9 @@ class Observation(Node):
                     f"{path} names no response file (RESPFILE): pass response=..., e.g. the "
                     "response of its source observation."
                 )
-            response = Instrument(load_response(rmf, arf), name=name and f"{name}_response")
+            response = load_response(rmf, arf, name=name)
         else:
-            response = _instrument(response, name)
+            response = as_response(response)
 
         counts = pha.counts
         if pha.net:
@@ -156,25 +166,30 @@ class Observation(Node):
         )
 
     @classmethod
-    def mock(cls, response, exposure, *, band=None, name=None) -> Observation:
-        """An observation with zero counts through ``response`` (an instrument, or its nodes
-        ``(grid, arf, rmf)`` or ``(grid, rmf)``), e.g. to simulate spectra with ``fakeit``."""
-        response = _instrument(response, name)
+    def mock(cls, response, exposure, *, band=None, name: str = "obs") -> Observation:
+        """An observation with zero counts through ``response`` (a `Response`, or its nodes
+        ``(arf, rmf)`` or ``(rmf,)``), e.g. to simulate spectra with ``fakeit``."""
+        response = as_response(response)
         channels = response.rmf.channels
         counts = np.zeros(len(channels))
         return cls(counts, channels, exposure=exposure, band=band, response=response, name=name)
 
     @property
+    def groups(self) -> Channels:
+        """The kept groups, the space of the observation."""
+        return self.space
+
+    @property
     def grouped_counts(self) -> np.ndarray:
         """Observed counts per kept group."""
-        return np.asarray(self.grouping @ self.counts, dtype=np.int64)
+        return np.asarray(self.grouping.sparse @ self.counts, dtype=np.int64)
 
     @property
     def in_energies(self) -> np.ndarray:
         """Bounds of the unfolded bins, the energy bins of the response, in keV:
         ``(e_low, e_high)``, of shape ``(2, n_bins)``."""
         if self.response is None:
-            raise ValueError(f"{self.name or 'This observation'} has no response.")
+            raise ValueError(f"{self.name} has no response.")
         return np.stack([self.response.grid.e_low, self.response.grid.e_high])
 
     @property
@@ -183,25 +198,22 @@ class Observation(Node):
         shape ``(2, n_groups)``."""
         return np.stack([self.groups.e_min, self.groups.e_max])
 
-    def background_ratio(self, background: Observation) -> np.ndarray:
-        """Per-channel factor turning expected counts in ``background`` into counts here."""
-        return _ratio(self, self.exposure_time, background, background.exposure_time)
-
-    def output_space(self, space):
-        # As the start of a path (a background entering another observation), it gives
-        # its expected counts per channel, before grouping.
-        if space is None or space == self.channels or space == self.groups:
-            return self.channels
-        raise TypeError(f"{self.name or 'Observation'} takes counts on its own channels.")
-
-    def matrix(self):
-        return self.grouping
+    def background_scale(self, background: Observation) -> BackgroundScale:
+        """The node turning the counts of a model of ``background`` in its own region into
+        counts here: the ratio of their BACKSCAL, a single number when it is the same in
+        every channel. It goes after the response:
+        ``model.add(obs, bkg_model, obs.background_scale(bkg))``."""
+        if background.channels != self.channels:
+            raise ValueError(f"{background.name} and {self.name} have different channels.")
+        ratio = _uniform(np.nan_to_num(self.backscal / background.backscal))
+        space = None if np.ndim(ratio) == 0 else self.channels
+        return BackgroundScale(f"{background.name}_to_{self.name}", ratio, space=space)
 
     def plot_grouping(self):
         """Show which channels each kept group gathers."""
         import matplotlib.pyplot as plt
 
-        plt.imshow(self.grouping.toarray(), aspect="auto", interpolation="none", cmap="Greys")
+        plt.imshow(self.grouping.matrix, aspect="auto", interpolation="none", cmap="Greys")
         plt.xlabel("Channels")
         plt.ylabel("Groups")
 
@@ -214,10 +226,10 @@ class Observation(Node):
         }
 
 
-def _instrument(response, name) -> Instrument:
-    if isinstance(response, Instrument):
-        return response
-    return Instrument(response, name=name and f"{name}_response")
+def _uniform(values: np.ndarray):
+    """``values``, or their single value when they are all the same."""
+    values = np.asarray(values, dtype=np.float64)
+    return float(values.flat[0]) if np.all(values == values.flat[0]) else values
 
 
 def _ratio(source, source_exposure, background, background_exposure) -> np.ndarray:

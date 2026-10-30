@@ -55,7 +55,7 @@ def test_every_component_exposes_fittable_parameters(name):
     """Every component declares at least one parameter."""
     component = {**additive_components, **multiplicative_components}[name]()
 
-    assert len(component.params()) > 0
+    assert len(component.parameters()) > 0
 
 
 @pytest.mark.parametrize("test_input", list(multiplicative_components.keys()))
@@ -71,33 +71,6 @@ def test_multiplicative_components(test_input):
     )
     out = spectral_model.photon_flux(e_low, e_high)
     assert out.shape == e_low.shape
-
-
-def test_mermaid_representation(tmp_path):
-    spectral_model = Tbabs() * (Powerlaw() + Blackbodyrad())
-    expected = """flowchart LR
-    n0("Tbabs (1)")
-    n1{"×"}
-    n2("Powerlaw (1)")
-    n3{"+"}
-    n4("Blackbodyrad (1)")
-    n0 --> n1
-    n2 --> n3
-    n3 --> n1
-    n4 --> n3
-    out("Output")
-    n1 --> out"""
-
-    assert spectral_model.to_mermaid() == expected
-    assert spectral_model.to_mermaid(tmp_path / "model.mmd") is None
-    assert (tmp_path / "model.mmd").read_text() == expected + "\n"
-
-
-def test_mermaid_labels_components_by_class_and_number():
-    mermaid = (MultiplicativeConstant() * (Powerlaw() + Powerlaw())).to_mermaid()
-
-    assert '("MultiplicativeConstant (1)")' in mermaid
-    assert '("Powerlaw (1)")' in mermaid and '("Powerlaw (2)")' in mermaid
 
 
 def test_tbpcf_at_full_covering_fraction_matches_tbabs():

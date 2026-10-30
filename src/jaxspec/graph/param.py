@@ -1,14 +1,16 @@
-"""Parameters and the base class of every node of a jaxspec graph.
+"""Parameters, and the base of everything that holds them.
 
-A [`Param`][jaxspec.model.node.Param] describes one parameter: its initial value and how
-inference treats it. Nodes hold Params as static fields; the values used by an evaluation
-are passed separately, so neither nodes nor Params ever change. The same Param object in
-two places is one shared parameter.
+A [`Param`][jaxspec.graph.param.Param] is one parameter: its value, and its prior when it
+is free. Components and nodes declare theirs as static fields (`param(init)`), and
+`set_parameters` changes them in place. The same Param object in several places is one
+parameter: a change made through one of them is seen by all.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import difflib
+
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from functools import cache, partial
 from typing import Any
@@ -18,27 +20,39 @@ import numpy as np
 
 from numpyro.distributions import Distribution
 
-#: Space of a spectral model bound to its values, before integration on a grid.
-MODEL = "MODEL"
 
-
-@dataclass(frozen=True, eq=False, repr=False)
 class Param:
-    """A model parameter.
+    """A parameter.
 
-    It is free when it has a prior, fixed at ``value`` when ``fixed`` is set, and must
-    be given a prior or a value before inference otherwise. ``value`` is also the value
-    an evaluation uses when none is given.
+    It is free when it has a prior, fixed at its value when it was given one, and at its
+    default value otherwise: an evaluation uses that value, inference refuses it.
 
     Parameters:
-        value: The initial (or fixed) value.
-        prior: The prior distribution of a free parameter.
-        fixed: Whether the parameter is fixed at ``value``.
+        value: The default value, the fixed value, or where a free parameter starts.
+        prior: The prior of a free parameter.
+        fixed: Whether the parameter is fixed at its value.
     """
 
-    value: Any
-    prior: Distribution | None = None
-    fixed: bool = False
+    #: The number of changes made to any parameter, so that compiled code knows when the
+    #: priors or the fixed values it was built with are no longer current.
+    edits = 0
+
+    def __init__(self, value: Any = None, prior: Distribution | None = None, fixed: bool = False):
+        self.value, self.prior, self.fixed = value, prior, fixed
+
+    def set(self, x: Any) -> None:
+        """Free the parameter with the prior ``x``, a distribution, or fix it at ``x``, a
+        number or an array."""
+        if isinstance(x, Param):
+            raise TypeError(
+                "A parameter is shared by passing the same Param to the objects that use it "
+                "when they are built, not by setting it."
+            )
+        if isinstance(x, Distribution):
+            self.value, self.prior, self.fixed = _broadcast(self.value, x), x, False
+        else:
+            self.value, self.prior, self.fixed = x, None, True
+        Param.edits += 1
 
     def __repr__(self):
         if self.prior is not None:
@@ -49,8 +63,6 @@ class Param:
         _treescope_setup()
         from treescope import rendering_parts
 
-        if isinstance(self, Link):
-            return rendering_parts.text(repr(self))
         # The value and the prior go through the renderer, so that arrays are summarised.
         args = [subtree_renderer(self.value, path=_child(path, "value"))]
         if self.prior is not None:
@@ -62,48 +74,31 @@ class Param:
         )
 
 
-@dataclass(frozen=True, eq=False, repr=False)
-class Link(Param):
-    """A parameter computed from others, ``fn(*sources)``; never sampled.
-
-    Parameters:
-        fn: The function of the source values.
-        sources: The parameters it depends on.
-    """
-
-    fn: Callable | None = None
-    sources: tuple[Param, ...] = ()
-
-    def __init__(self, fn: Callable, *sources: Param):
-        super().__init__(None)
-        object.__setattr__(self, "fn", fn)
-        object.__setattr__(self, "sources", sources)
-
-    def __repr__(self):
-        return f"Link({getattr(self.fn, '__name__', self.fn)}, {len(self.sources)} sources)"
+def _broadcast(value: Any, prior: Distribution) -> Any:
+    """The starting value of a parameter given ``prior``, with the shape of its samples."""
+    shape = prior.batch_shape + prior.event_shape
+    if shape and value is not None and np.shape(value) != shape:
+        return np.full(shape, value, dtype=float)
+    return value
 
 
 def to_param(x: Any, init: Any) -> Param:
     """Turn what a user passes for a parameter into a Param.
 
-    ``None`` keeps the initial value, a Distribution makes the parameter free (its
-    initial value broadcast to the shape of a sample), a Param (or Link) is used as is,
-    so it is shared, and anything else fixes the value.
+    ``None`` leaves it at its default value ``init``, a Distribution makes it free, a
+    Param is used as is, so it is shared, and anything else fixes it.
     """
     if x is None:
         return Param(init)
     if isinstance(x, Param):
         return x
     if isinstance(x, Distribution):
-        shape = x.batch_shape + x.event_shape
-        if shape and init is not None:
-            init = np.full(shape, init, dtype=float)
-        return Param(init, prior=x)
+        return Param(_broadcast(init, x), prior=x)
     return Param(x, fixed=True)
 
 
 def param(init: Any):
-    """Declare a parameter field of a node, with ``init`` as its initial value."""
+    """Declare a parameter field, with ``init`` as its default value."""
     return eqx.field(
         static=True, default=None, kw_only=True, converter=partial(to_param, init=init)
     )
@@ -114,10 +109,11 @@ def param_set():
     return eqx.field(static=True, default=(), kw_only=True, metadata={"param_set": True})
 
 
-class Node(eqx.Module):
-    """Base class of every node of a jaxspec graph.
+class Parametrised(eqx.Module):
+    """Something that holds parameters, a component or a node of a graph.
 
-    Nodes compare and hash by identity: one object is one node, whatever its values.
+    It is one object: it compares and hashes by identity, whatever its values. Its
+    parameters are its static fields declared with `param` or `param_set`.
     """
 
     name: str | None = eqx.field(static=True, default=None, kw_only=True)
@@ -125,8 +121,8 @@ class Node(eqx.Module):
     __eq__ = object.__eq__
     __hash__ = object.__hash__
 
-    def params(self) -> dict[str, Param]:
-        """The parameters of this node, by local name, in declaration order."""
+    def parameters(self) -> dict[str, Param]:
+        """The parameters, by the name of the argument they feed, in declaration order."""
         found = {}
         for f in fields(self):
             value = getattr(self, f.name)
@@ -136,20 +132,22 @@ class Node(eqx.Module):
                 found.update(value)
         return found
 
-    def output_space(self, space):
-        """What this node produces from an input in ``space`` (``None`` for a source).
+    def set_parameters(self, values: Mapping[str, Any]):
+        """Free (a distribution) or fix (a number, an array) parameters, by name, in place.
 
-        Raises ``TypeError`` when the node cannot take that input.
+        Returns the object itself, so that it can be set where it is built.
         """
-        raise TypeError(f"{type(self).__name__} cannot be placed in a forward graph.")
-
-    def matrix(self):
-        """The fixed linear map of this node, if it is one (``None`` otherwise)."""
-        return None
+        own = self.parameters()
+        for name in values:
+            if name not in own:
+                raise KeyError(_unknown(name, own, f"{type(self).__name__} {self.name or ''}"))
+        for name, value in values.items():
+            own[name].set(value)
+        return self
 
     def _treescope_figures(self) -> dict[str, Callable]:
         """Figures shown by treescope under some fields, ``{field: figure}``, where
-        ``figure()`` renders one (see ``jaxspec.model._display``).
+        ``figure()`` renders one (see ``jaxspec.graph._display``).
 
         These fields are shown even when they are left out of the repr.
         """
@@ -177,17 +175,11 @@ class Node(eqx.Module):
         return {"text/html": treescope.render_to_html(self), "text/plain": repr(self)}
 
 
-def name_params(owners: Iterable[tuple[str, Node]]) -> dict[Param, list[str]]:
-    """Every name of every Param found in ``owners``, the canonical name first.
-
-    ``owners`` pairs a prefix with a node. A Param reached from several nodes, or from one
-    node under several prefixes, is named after the first pair it is found in.
-    """
-    found: dict[Param, list[str]] = {}
-    for prefix, node in owners:
-        for local, p in node.params().items():
-            found.setdefault(p, []).append(f"{prefix}.{local}")
-    return found
+def _unknown(name: str, known, owner: str) -> str:
+    """The message for a parameter name that ``owner`` does not have."""
+    close = difflib.get_close_matches(name, list(known), n=1)
+    hint = f" Did you mean {close[0]!r}?" if close else ""
+    return f"{owner.strip()} has no parameter {name!r}.{hint}"
 
 
 def _distribution_args(d: Distribution) -> dict[str, Any]:

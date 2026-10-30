@@ -32,11 +32,13 @@ def derived_sites(model):
 def values_of(source, **overrides):
     """Initial values of every parameter of ``source``, keyed by Param."""
     values = {
-        p: p.value for component in source.components.values() for p in component.params().values()
+        p: p.value
+        for component in source.components.values()
+        for p in component.parameters().values()
     }
     for name, value in overrides.items():
         component, parameter = name.split(".")
-        values[source.components[component].params()[parameter]] = value
+        values[source.components[component].parameters()[parameter]] = value
     return values
 
 

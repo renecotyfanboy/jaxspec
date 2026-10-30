@@ -8,17 +8,12 @@ import pytest
 
 from test_tabulated import write_table
 
-from jaxspec.forward.grid import redistribute
+from jaxspec.graph.param import Param, param
+from jaxspec.graph.space import EnergyBins, is_contiguous, redistribute
 from jaxspec.model import additive, multiplicative
-from jaxspec.model._energy_bins import EnergyBins, is_contiguous
-from jaxspec.model.abc import (
-    AdditiveComponent,
-    MultiplicativeComponent,
-    SpectralModel,
-    _overrides,
-)
+from jaxspec.model.abc import AdditiveComponent, MultiplicativeComponent, _overrides
 from jaxspec.model.additive import Additiveconstant, Gauss, Powerlaw
-from jaxspec.model.node import Param, param
+from jaxspec.model.spectral import SpectralModel
 from jaxspec.model.tabulated import ATable, ETable, MTable
 
 EDGES = np.geomspace(0.3, 12.0, 41)
@@ -227,7 +222,7 @@ def test_numpy_bounds_give_arrays():
 
 
 def _defaults(component):
-    return {name: p.value for name, p in component.params().items()}
+    return {name: p.value for name, p in component.parameters().items()}
 
 
 def _per_bin_photon_flux(component, e_low, e_high, n_points):
@@ -441,8 +436,8 @@ def test_factor_evaluates_once_per_distinct_point():
             shapes.append(energy.shape)
             return jnp.exp(-tau / energy)
 
-    (Toy() * Powerlaw()).photon_flux(E_LOW, E_HIGH, n_points=5)
-    assert shapes == [(4 * N_BINS + 1,)]
+    (Toy() * Powerlaw()).photon_flux(E_LOW, E_HIGH)
+    assert shapes == [(N_BINS + 1,)]
 
 
 @pytest.mark.parametrize("table", ["mtable", "etable"])

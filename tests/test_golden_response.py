@@ -27,8 +27,8 @@ def test_response_matches_0_4(observations, name):
     }
 
     # The 0.4 transfer matrix, from the node matrices in the same order: G @ ((R * A) * t).
-    area_weighted = rmf.matrix().astype(np.float64) @ arf.matrix()
-    transfer = (obs.matrix() @ (area_weighted * obs.exposure_time)).toarray()
+    area_weighted = rmf.operator().astype(np.float64) @ scipy.sparse.diags_array(arf.area)
+    transfer = (obs.grouping.operator() @ (area_weighted * obs.exposure_time)).toarray()
 
     assert transfer.shape == tuple(ref["shape"])
     for i in range(2):
@@ -41,7 +41,7 @@ def test_response_matches_0_4(observations, name):
     np.testing.assert_array_equal(obs.out_energies, ref["out_energies"])
     np.testing.assert_array_equal(obs.grouped_counts, ref["folded_counts"])
     assert obs.exposure_time == float(ref["exposure"])
-    assert scipy.sparse.issparse(obs.matrix())
+    assert scipy.sparse.issparse(obs.grouping.operator())
 
 
 def test_in_energies_need_a_response(observations):

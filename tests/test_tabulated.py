@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jaxspec.model._energy_bins import EnergyBins
+from jaxspec.graph.space import EnergyBins
 from jaxspec.model.tabulated import ATable, ETable, MTable
 
 REFLIONX = (
@@ -135,7 +135,7 @@ def one_param(**kwargs):
 
 def _values(component, **given):
     """Every parameter value of the component: the given ones, else the initial ones."""
-    return {name: p.value for name, p in component.params().items()} | given
+    return {name: p.value for name, p in component.parameters().items()} | given
 
 
 def flux_of(atable, e_low, e_high, **given):
@@ -624,8 +624,7 @@ class TestLoader:
         )
 
     @pytest.mark.parametrize("cls", [ATable, ETable])
-    @pytest.mark.parametrize("method", ["photon_flux", "energy_flux"])
-    def test_a_cropped_table_raises_in_the_flux_methods(self, tmp_path, cls, method):
+    def test_a_cropped_table_raises_in_the_photon_flux(self, tmp_path, cls):
         from jaxspec.model.additive import Powerlaw
 
         edges = np.geomspace(0.01, 50.0, 201)
@@ -639,14 +638,13 @@ class TestLoader:
         table = cls(path, energy_band=(0.5, 8.0))
         src = table.named("src") if cls is ATable else (table * Powerlaw()).named("src")
         grid = np.geomspace(0.05, 16.0, 100)
-        flux = getattr(src, method)
-
         with pytest.raises(ValueError, match="energy_band"):
-            flux(grid[:-1], grid[1:])
-        # Traced bounds cannot be checked, and are evaluated as given.
+            src.photon_flux(grid[:-1], grid[1:])
         inside = np.geomspace(1.0, 5.0, 10)
         np.testing.assert_allclose(
-            jax.jit(flux)(inside[:-1], inside[1:]), flux(inside[:-1], inside[1:]), rtol=1e-12
+            jax.jit(lambda: src.photon_flux(inside[:-1], inside[1:]))(),
+            src.photon_flux(inside[:-1], inside[1:]),
+            rtol=1e-12,
         )
 
     def test_a_table_narrower_than_the_grid_is_used_as_is(self, tmp_path, observations):
@@ -676,7 +674,7 @@ class TestLoader:
 class TestIntegration:
     def test_parameters_and_leaves(self, unit_line_table):
         atable = ATable(unit_line_table)
-        assert list(atable.params()) == ["p", "norm"]
+        assert list(atable.parameters()) == ["p", "norm"]
         # The tabulated arrays are the array leaves; parameters never are.
         assert {id(leaf) for leaf in jax.tree.leaves(atable)} == {
             id(atable.spectra),
@@ -688,7 +686,7 @@ class TestIntegration:
             path=tmp_path / "zesc.fits", energ_lo=[1.0], energ_hi=[2.0], redshift=True, escale=True
         )
         atable = ATable(path)
-        assert set(atable.params()) == {"p", "norm", "escale", "z"}
+        assert set(atable.parameters()) == {"p", "norm", "escale", "z"}
         assert {id(leaf) for leaf in jax.tree.leaves(atable)} == {
             id(atable.spectra),
             id(atable.e_edges),

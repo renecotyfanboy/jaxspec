@@ -8,8 +8,8 @@ import numpy as np
 
 from jax.scipy.special import logsumexp
 
+from ...graph.param import Param, param
 from ..abc import AdditiveComponent
-from ..node import Param, param
 
 DEFAULT_FLUX_BAND = (0.5, 10.0)
 """Band used to normalize the disk models when none is given, in keV."""

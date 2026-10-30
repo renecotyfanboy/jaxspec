@@ -1,4 +1,4 @@
-"""Simulated spectra: batched parameters, noise, sharding, sparse operators."""
+"""Simulated spectra: batched parameters, noise, sharding."""
 
 import chex
 import jax
@@ -28,9 +28,9 @@ def observations():
     return load_example_observations("NGC7793_ULX4_ALL")
 
 
-def make_model(observations, names=("PN",), sparse=False):
+def make_model(observations, names=("PN",)):
     src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
-    model = Model(sparse=sparse)
+    model = Model()
     for name in names:
         model.add(observations[name], src)
     return model
@@ -55,14 +55,6 @@ def test_fakeits_parallel(observations):
     chex.assert_type(fakeit(model, values)["PN"], int)
 
 
-def test_fakeits_sparse_matches_dense(observations):
-    # JAX explicit sharding has no output-sharding rule for the BCOO product, so the
-    # sparse operators are tested on unsharded values.
-    dense = fakeit(make_model(observations), draws(16), apply_stat=False)["PN"]
-    sparse = fakeit(make_model(observations, sparse=True), draws(16), apply_stat=False)["PN"]
-    np.testing.assert_allclose(np.asarray(sparse), np.asarray(dense), rtol=1e-10)
-
-
 def test_mock_observation(observations):
     for obs in observations.values():
         mock = Observation.mock(obs.response, exposure=1e5, name="mock")
@@ -84,21 +76,17 @@ def test_partial_values_use_initial_values(observations):
     )
 
 
-def test_fixed_rows_are_given_only_at_their_value(observations):
-    model = make_model(observations)
-    exposure = model.parameters["PN_exposure.factor"].value
-    values = draws(3)
+def test_a_fixed_parameter_takes_the_value_given(observations):
+    model = Model()
+    model.add(observations["PN"], (Tbabs(nh=0.1) * Powerlaw(alpha=2.0, norm=1e-3)).named("src"))
+    once = fakeit(model, {}, apply_stat=False)["PN"]
+    given = fakeit(model, {"src.tbabs_1.nh": np.array([0.1, 0.5])}, apply_stat=False)["PN"]
 
-    with pytest.raises(ValueError, match="'PN_exposure.factor' is fixed"):
-        fakeit(model, values | {"PN_exposure.factor": np.array([1e3, 1e4, 1e5])})
-    same = values | {"PN_exposure.factor": np.full(3, exposure)}
-    np.testing.assert_array_equal(
-        np.asarray(fakeit(model, same, apply_stat=False)["PN"]),
-        np.asarray(fakeit(model, values, apply_stat=False)["PN"]),
-    )
+    np.testing.assert_array_equal(given[0], once)
+    assert not np.allclose(given[1], once)
 
 
-def test_fixed_rows_alone_keep_their_batch_axes(observations):
+def test_fixed_parameters_alone_keep_their_batch_axes(observations):
     model = Model()
     model.add(observations["PN"], (Tbabs(nh=0.1) * Powerlaw(alpha=2.0, norm=1e-3)).named("src"))
     once = fakeit(model, {}, apply_stat=False)["PN"]
@@ -108,25 +96,27 @@ def test_fixed_rows_alone_keep_their_batch_axes(observations):
     np.testing.assert_array_equal(expected["PN"][3, 1], once)
 
 
-def test_prior_samples_simulate_with_links_and_derived_quantities(observations):
-    """Links and derived quantities are outputs among the draws, not values to set."""
+def test_prior_samples_simulate_with_derived_quantities(observations):
+    """Derived quantities are outputs among the draws, not values to set."""
     src = (
         Tbabs(nh=dist.Uniform(0.1, 0.4))
-        * (Powerlaw(alpha=dist.Uniform(1, 3)) + Diskbb(Tin=dist.Uniform(0.5, 2.0), norm=1e-4))
+        * (
+            Powerlaw(alpha=dist.Uniform(1, 3), norm=1e-3)
+            + Diskbb(Tin=dist.Uniform(0.5, 2.0), norm=1e-4)
+        )
     ).named("src")
     model = Model()
     model.add(observations["PN"], src)
-    model.parameters.link("src.powerlaw_1.norm", lambda nh: 1e-3 * nh, "src.tbabs_1.nh")
     samples = model.prior_samples(num_samples=4)
 
-    assert {"src.powerlaw_1.norm", "derived.src.diskbb_1.norm_xspec"} <= set(samples)
+    assert "derived.src.diskbb_1.norm_xspec" in samples
     expected = fakeit(model, samples, apply_stat=False)["PN"]
     free = {name: samples[name] for name in model.parameter_names}
     np.testing.assert_array_equal(expected, fakeit(model, free, apply_stat=False)["PN"])
     assert expected.shape == (4, observations["PN"].groups.number.size)
 
 
-def test_no_values_simulate_at_the_table_values(observations):
+def test_no_values_simulate_at_the_values_of_the_parameters(observations):
     model = make_model(observations)
 
     np.testing.assert_array_equal(fakeit(model, {}, apply_stat=False)["PN"], model.forward()["PN"])

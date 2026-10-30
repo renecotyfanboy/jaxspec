@@ -74,13 +74,13 @@ def test_quality_column_wins_over_a_stale_keyword():
     np.testing.assert_array_equal(np.flatnonzero(DataPHA.from_file(pha).quality), bad)
 
     obs = Observation.from_file(pha, band=(0.3, 10.0))
-    assert not obs.grouping.toarray()[:, bad].any()
+    assert not obs.grouping.matrix[:, bad].any()
     # The last group was channel 1998 alone, [9.99, 9.995] keV.
     assert obs.groups.e_max[-1] == pytest.approx(9.99)
 
 
 def test_a_response_without_arf():
-    """``(grid, rmf)`` is the response without ARF (e.g. a particle background)."""
+    """``(rmf,)`` is a response without ARF (e.g. a particle background)."""
     import numpy as np
 
     from jaxspec.data.util import example_files
@@ -90,8 +90,8 @@ def test_a_response_without_arf():
     files = example_files("NGC7793_ULX4_PN")["PN"]
     response = load_response(files["rmf"])
     grid, rmf = response.grid, response.rmf
-    read = Observation.from_file(files["pha"], response=(grid, rmf), band=(0.5, 8.0), name="read")
-    mock = Observation.mock((grid, rmf), 1e4, band=(0.5, 8.0), name="mock")
+    read = Observation.from_file(files["pha"], response=(rmf,), band=(0.5, 8.0), name="read")
+    mock = Observation.mock((rmf,), 1e4, band=(0.5, 8.0), name="mock")
     reference = load_example_observations("NGC7793_ULX4_PN")["PN"]
 
     np.testing.assert_array_equal(read.grouped_counts, reference.grouped_counts)

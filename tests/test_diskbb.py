@@ -136,7 +136,7 @@ def _disk_model(model_cls, tin=1.3, norm=3.7e-3, p=0.65, band=BAND):
 
 
 def _default_continuum(model, energy):
-    return model.continuum(energy, **{k: p.value for k, p in model.params().items()})
+    return model.continuum(energy, **{k: p.value for k, p in model.parameters().items()})
 
 
 # --- Shape kernels ---------------------------------------------------------------

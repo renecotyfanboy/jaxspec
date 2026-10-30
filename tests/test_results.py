@@ -103,29 +103,13 @@ def test_input_parameters_refuse_a_free_parameter_missing_from_the_posterior(obs
         result.input_parameters
 
 
-def test_input_parameters_compute_the_links(observations):
-    posterior = draws()
-    del posterior["src.powerlaw_1.norm"]
-    result = powerlaw_result(observations, posterior)
-    result.model.parameters.link("src.powerlaw_1.norm", lambda a: 1e-4 * a, "src.powerlaw_1.alpha")
-
-    values = result.input_parameters
-    np.testing.assert_allclose(
-        values["src.powerlaw_1.norm"], 1e-4 * posterior["src.powerlaw_1.alpha"]
-    )
-
-
-def test_input_parameters_follow_the_posterior_and_the_table(observations):
-    """Nothing is cached: dropping draws, or fixing a parameter on the result, is seen by
-    the next flux."""
+def test_input_parameters_follow_the_posterior(observations):
+    """Nothing is cached: dropping draws is seen by the next flux."""
     result = powerlaw_result(observations, draws())
     assert result.photon_flux(0.5, 2.0).shape == (1, 70)
 
     result.inference_data = result.inference_data.sel(draw=slice(20, None))
     assert result.photon_flux(0.5, 2.0).shape == (1, 50)
-
-    result.model.parameters.fix("src.powerlaw_1.alpha", value=2.0)
-    np.testing.assert_array_equal(result.input_parameters["src.powerlaw_1.alpha"], 2.0)
 
 
 def test_to_chain_of_a_single_parameter(observations):

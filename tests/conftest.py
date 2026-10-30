@@ -165,21 +165,25 @@ def quick_disk_result(observations):
 
 @pytest.fixture(scope="session")
 def quick_bkg_result(observations):
-    """A latent background and a cross-calibration gain shared by the two MOS."""
+    """A background model in the background and source regions of PN, and a
+    cross-calibration constant shared by the two MOS."""
     import numpyro.distributions as dist
 
-    from jaxspec.forward import Instrument, Model, Observation
-    from jaxspec.model.instrument import ConstantGain
+    from jaxspec.forward import Model, Observation
+    from jaxspec.graph import DiagonalNode, Param
+    from jaxspec.model.additive import Powerlaw
 
     pn, mos1, mos2 = observations
     source = source_model()
-    cross = ConstantGain(factor=dist.Uniform(0.8, 1.2))
+    cross = DiagonalNode("MOS_cal", Param(1.0, prior=dist.Uniform(0.8, 1.2)))
     model = Model()
     model.add(pn, source)
     for mos in (mos1, mos2):
-        model.add(mos, source, Instrument(mos.response, cross, name=f"{mos.name}_cal"))
+        model.add(mos, source, cross)
     bkg = Observation.from_file(pn.background_file, response=pn.response, name="PN_bkg")
-    model.add_background(pn, bkg, None)
+    nxb = Powerlaw(alpha=dist.Uniform(0, 5), norm=dist.LogUniform(1e-7, 1e-3)).named("bkg")
+    model.add(bkg, nxb)
+    model.add(pn, nxb, pn.background_scale(bkg))
     return _quick_fit(model)
 
 

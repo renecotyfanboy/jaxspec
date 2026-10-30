@@ -1,40 +1,38 @@
-"""Instrument responses: the effective area, the redistribution matrix, and the
-instrument node that joins them with the effects that alter them."""
+"""Instrument responses: the effective area and the redistribution matrix, two nodes of
+the graph, and the response that holds them in the order a path goes through them."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
-import equinox as eqx
 import numpy as np
-import scipy.sparse
 
 from ..data.ogip import DataARF, DataRMF
-from ..model import _display
-from ..model._graph_util import increment_name
-from ..model.instrument import InstrumentEffect, redefines
-from ..model.node import MODEL, Node
-from .grid import Channels, EnergyGrid
+from ..graph import _display
+from ..graph.node import DiagonalNode, MatrixNode
+from ..graph.space import Channels, EnergyGrid
 
 
-class ARF(Node):
+class ARF(DiagonalNode):
     """Effective area on an energy grid: multiplies a flux by the area of each bin.
 
-    Attributes:
+    Parameters:
         grid: The energy bins of the area.
         area: The effective area, in cm².
+        name: The name of the node.
     """
 
-    grid: EnergyGrid
-    area: np.ndarray = eqx.field(repr=False)
+    def __init__(self, grid: EnergyGrid, area, name: str = "arf"):
+        super().__init__(name, area, space=grid)
 
-    def output_space(self, space):
-        if self.grid.same_bins(space):
-            return self.grid
-        raise TypeError(f"{self.name or 'ARF'} takes a flux on its own energy grid.")
+    @property
+    def grid(self) -> EnergyGrid:
+        return self.space
 
-    def matrix(self):
-        return scipy.sparse.diags_array(self.area)
+    @property
+    def area(self) -> np.ndarray:
+        return self.factor
 
     def plot(self, xscale="log", yscale="log", **kwargs):
         """Plot the effective area against energy."""
@@ -49,32 +47,37 @@ class ARF(Node):
     def _treescope_figures(self):
         grid = self.grid
         return {
-            "area": lambda: _display.spectrum(
+            "factor": lambda: _display.spectrum(
                 self.area, grid.e_low, grid.e_high, "effective area", "cm²", mean=True
             )
         }
 
 
-class RMF(Node):
+class RMF(MatrixNode):
     """Redistribution matrix: turns a rate per energy bin into a rate per channel.
 
-    Attributes:
+    Parameters:
         grid: The energy bins the matrix reads.
         channels: The detector channels it writes.
         redistribution: The ``(n_channels, n_energies)`` redistribution matrix.
+        name: The name of the node.
     """
 
-    grid: EnergyGrid
-    channels: Channels
-    redistribution: scipy.sparse.csr_array = eqx.field(repr=False)
+    def __init__(self, grid: EnergyGrid, channels: Channels, redistribution, name: str = "rmf"):
+        super().__init__(name, redistribution, space=grid, output_space=channels)
 
-    def output_space(self, space):
-        if self.grid.same_bins(space):
-            return self.channels
-        raise TypeError(f"{self.name or 'RMF'} takes a flux on its own energy grid.")
+    @property
+    def grid(self) -> EnergyGrid:
+        return self.space
 
-    def matrix(self):
-        return self.redistribution
+    @property
+    def channels(self) -> Channels:
+        return self.output_space
+
+    @property
+    def redistribution(self):
+        """The matrix, scipy sparse."""
+        return self.sparse
 
     def plot(self, cmap=None, vmin=1e-6, vmax=1.0, **kwargs):
         """Plot the redistribution matrix, channel energy against photon energy."""
@@ -100,87 +103,38 @@ class RMF(Node):
     def _treescope_figures(self):
         grid, channels = self.grid, self.channels
         return {
-            "redistribution": lambda: _display.matrix(
+            "matrix": lambda: _display.matrix(
                 self.redistribution, grid.e_low, grid.e_high, channels.e_min, channels.e_max
             )
         }
 
 
-class Instrument(Node):
-    """A response and the effects that alter it: from a spectral model to the rate per
-    channel of a detector.
+class Response(NamedTuple):
+    """The response of an instrument: its effective area, if any, and its redistribution
+    matrix, in the order a path goes through them: ``model.add_path(src, *response, obs)``."""
 
-    As a node, it integrates a spectral model over its energy grid (or resamples a flux
-    given on another grid) and applies its effects at their step of the response, in the
-    order they are given: the energies the model is evaluated at (on the first grid of
-    the path), a factor per energy bin, the effective area, the rate reaching the detector,
-    the redistribution and the rate per channel. Everything entering it for one
-    observation is summed before the effects on the rate, which may be non-linear.
-
-    ```python
-    cal = Instrument(obs.response, ConstantGain(factor=dist.Uniform(0.8, 1.2)), name="MOS1_cal")
-    model.add(obs, src, cal)  # parameter MOS1_cal.constantgain_1.factor
-    ```
-
-    Effects are named like the components of a spectral model, after their class and in
-    order: ``constantgain_1``, ``constantgain_2``... The same effect in two instruments
-    shares its parameters; each instrument computes its own effects.
-
-    Parameters:
-        response: An instrument, whose response and effects are kept, or the nodes
-            ``(grid, arf, rmf)``, ``(grid, rmf)`` without effective area.
-        *effects: The effects to add.
-        name: The name of the node.
-
-    Attributes:
-        grid: The energy bins of the response.
-        arf: The effective area, if any.
-        rmf: The redistribution matrix.
-        effects: The effects, by name.
-    """
-
-    grid: EnergyGrid
     arf: ARF | None
     rmf: RMF
-    effects: dict[str, InstrumentEffect]
 
-    def __init__(self, response, *effects: InstrumentEffect, name: str | None = None):
-        if isinstance(response, Instrument):
-            grid, arf, rmf = response.grid, response.arf, response.rmf
-            named = dict(response.effects)
-        else:
-            grid, arf, rmf = (response[0], None, response[1]) if len(response) == 2 else response
-            named = {}
-        for part in (arf, rmf):
-            if part is not None and not part.grid.same_bins(grid):
-                raise ValueError(f"The {type(part).__name__} does not share the energy grid.")
-        for effect in effects:
-            if not isinstance(effect, InstrumentEffect):
-                raise TypeError(f"{effect!r} is not an instrument effect.")
-            named[increment_name(f"{type(effect).__name__}_1".lower(), set(named))] = effect
-        if arf is None and any(redefines(e, "rate") for e in named.values()):
-            raise ValueError(
-                "An effect on the rate reaching the detector (e.g. Pileup) needs the "
-                "effective area: this response has no ARF."
-            )
-        self.grid, self.arf, self.rmf, self.effects = grid, arf, rmf, named
-        self.name = name
-
-    def output_space(self, space):
-        if space is MODEL or isinstance(space, EnergyGrid):
-            return self.rmf.channels
-        raise TypeError(
-            f"{self.name or 'Instrument'} takes a spectral model or a flux on an energy grid."
-        )
-
-    def owners(self, prefix: str = "") -> list[tuple[str, InstrumentEffect]]:
-        """``(prefix + effect name, effect)`` pairs, for a parameter table."""
-        return [(f"{prefix}{name}", effect) for name, effect in self.effects.items()]
+    @property
+    def grid(self) -> EnergyGrid:
+        """The energy bins of the response."""
+        return self.rmf.grid
 
 
-def load_response(rmf: str | Path, arf: str | Path | None = None) -> Instrument:
-    """Load a response from OGIP files as an [`Instrument`][jaxspec.forward.response.Instrument]
-    without effect.
+def as_response(response) -> Response:
+    """A response, from a `Response` or its nodes ``(arf, rmf)`` or ``(rmf,)``."""
+    if isinstance(response, Response):
+        return response
+    response = tuple(response)
+    arf, rmf = (None, *response) if len(response) == 1 else response
+    if arf is not None and not arf.grid.same_bins(rmf.grid):
+        raise ValueError("The ARF and the RMF do not share their energy grid.")
+    return Response(arf, rmf)
+
+
+def load_response(rmf: str | Path, arf: str | Path | None = None, *, name: str = "") -> Response:
+    """Load a response from OGIP files.
 
     Energy bins starting at zero or read by no channel are dropped from both the ARF and
     the RMF, which share one grid. Without ARF, the RMF keeps its matrix as read (an RSP
@@ -191,7 +145,9 @@ def load_response(rmf: str | Path, arf: str | Path | None = None) -> Instrument:
     Parameters:
         rmf: Path to the RMF (or RSP) file.
         arf: Path to the ARF file, if any.
+        name: The prefix of the names of the nodes, ``<name>_arf`` and ``<name>_rmf``.
     """
+    prefix = f"{name}_" if name else ""
     data = DataRMF.from_file(rmf)
     e_low = np.asarray(data.energ_lo, dtype=np.float64)
     e_high = np.asarray(data.energ_hi, dtype=np.float64)
@@ -204,10 +160,10 @@ def load_response(rmf: str | Path, arf: str | Path | None = None) -> Instrument:
         e_min=np.asarray(data.e_min, dtype=np.float64),
         e_max=np.asarray(data.e_max, dtype=np.float64),
     )
-    response = RMF(grid=grid, channels=channels, redistribution=matrix[:, keep])
+    redistribution = RMF(grid, channels, matrix[:, keep], name=f"{prefix}rmf")
 
     if arf is None:
-        return Instrument((grid, response))
+        return Response(None, redistribution)
     if data.includes_area:
         raise ValueError(
             f"{rmf} already includes the effective area (HDUCLAS3 = 'FULL', or a matrix in "
@@ -220,4 +176,5 @@ def load_response(rmf: str | Path, arf: str | Path | None = None) -> Instrument:
         and np.allclose(arf_data.energ_hi, e_high, rtol=1e-6, atol=0)
     ):
         raise ValueError(f"The energy bins of the ARF {arf} are not those of the RMF {rmf}.")
-    return Instrument((grid, ARF(grid=grid, area=arf_data.specresp[keep]), response))
+    area = ARF(grid, arf_data.specresp[keep], name=f"{prefix}arf")
+    return Response(area, redistribution)

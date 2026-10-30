@@ -12,10 +12,10 @@ import numpy as np
 
 from astropy.table import Table
 
+from ..graph.param import Param, param
 from ..util.online_storage import table_manager
 from ._additive import APEC, Diskbb, Diskpbb
 from .abc import AdditiveComponent
-from .node import Param, param
 
 # Explicit, because griffe treats an imported name as private unless it is listed
 # here: without this the components implemented under ``_additive`` (APEC, Diskbb,

@@ -12,9 +12,7 @@ import scipy.sparse
 from matplotlib.container import ErrorbarContainer
 from matplotlib.patches import StepPatch
 
-from jaxspec.forward import Model, Observation
-from jaxspec.forward.grid import Channels, EnergyGrid
-from jaxspec.forward.response import ARF, RMF
+from jaxspec.forward import ARF, RMF, Channels, EnergyGrid, Model, Observation, fakeit
 from jaxspec.model.additive import Powerlaw
 from jaxspec.plot import plot_counts, plot_model, plot_ppc, plot_residuals
 from jaxspec.plot._draw import _poisson_interval
@@ -32,7 +30,6 @@ def toy(counts=COUNTS, edges=EDGES, quality=None, area=None):
     channels = Channels(np.arange(n), edges[:-1], edges[1:])
     area = np.full(n, 100.0) if area is None else area
     response = (
-        grid,
         ARF(grid=grid, area=area),
         RMF(grid=grid, channels=channels, redistribution=scipy.sparse.eye_array(n, format="csr")),
     )
@@ -345,10 +342,10 @@ def test_ppc_components_by_name(quick_result):
     assert legend_texts(fig) == ["Observed", "Model", "Continuum"]
 
 
-def test_ppc_components_by_list_and_branch(quick_result):
-    fig = plot_ppc(quick_result, components=["src", "src.tbabs_1*powerlaw_1"])
+def test_ppc_components_by_list(quick_result):
+    fig = plot_ppc(quick_result, components=["src", "src.powerlaw_1"])
 
-    assert legend_texts(fig) == ["Observed", "Model", "src", "src.tbabs_1*powerlaw_1"]
+    assert legend_texts(fig) == ["Observed", "Model", "src", "src.powerlaw_1"]
 
 
 def test_ppc_component_summed_as_asked(quick_result):
@@ -398,7 +395,7 @@ def test_ppc_overlays_are_compiled_once_per_observation(quick_joint_result, monk
 def test_ppc_overlays_of_an_observation_leave_the_others_out(observations):
     """With one source per observation, the components of one observation cost about a
     third of those of the three."""
-    from jaxspec.model.abc import _BATCH
+    from jaxspec.model.spectral import _BATCH
     from jaxspec.plot import _predictive
 
     model = Model()
@@ -420,19 +417,32 @@ def test_ppc_overlays_of_an_observation_leave_the_others_out(observations):
         return jax.lax.map(one, values, batch_size=_BATCH)
 
     _predictive._expected_counts(result, "PN")
-    one_observation = model._compile()[4]["expected_counts", "PN"]
+    one_observation = next(
+        f for key, f in model._compiled.items() if key[:2] == ("expected_counts", "PN")
+    )
     assert flops(one_observation) < 0.5 * flops(jax.jit(everything))
 
 
 def test_ppc_background_of_the_source_only(quick_bkg_result):
-    """The latent background shows on the source, not on the background spectrum."""
+    """The background model shows as a background on the source, not on the background
+    spectrum, where it is the model."""
     assert "Background" in legend_texts(plot_ppc(quick_bkg_result, "PN"))
     assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, "PN_bkg"))
     assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, "PN", background=False))
 
 
-def test_ppc_photon_flux_without_response_falls_back(quick_bkg_result):
-    fig = plot_ppc(quick_bkg_result, "PN_bkg", y_type="photon_flux_density")
+def test_ppc_photon_flux_without_response_falls_back(observations):
+    pn = observations[0]
+    bare = Observation(pn.counts, pn.channels, exposure=pn.exposure_time, name="bare")
+    source = Powerlaw(alpha=dist.Uniform(1, 3), norm=dist.LogUniform(1e-5, 1e-3)).named("src")
+    model = Model().add_path(source, *pn.response, bare)  # no response of its own
+    draws = model.prior_samples(num_samples=4)
+    predictive = fakeit(model, draws)["bare"]
+    inference_data = az.from_dict(
+        posterior={k: v[None] for k, v in draws.items()},
+        posterior_predictive={"observed.bare": predictive[None]},
+    )
+    fig = plot_ppc(FitResult(model, inference_data), "bare", y_type="photon_flux_density")
 
     assert fig.axes[0].get_ylabel().startswith("Count rate")
 
@@ -447,25 +457,30 @@ def test_ppc_rejects_unknown_options(quick_result, kwargs, match):
 
 
 def test_parts_follow_the_contributions_of_forward(observations):
-    """The labels ``plot_ppc`` selects by are those of ``forward(components=True)``, through
-    a background with a model of its own too."""
+    """The labels ``plot_ppc`` selects by are those of ``forward(components=True)``, a
+    background model in the source region included."""
     import numpyro.distributions as dist
 
     from conftest import background_of, source_model
 
     from jaxspec.forward import Model
     from jaxspec.model import Powerlaw
-    from jaxspec.plot._predictive import _chains, _parts
+    from jaxspec.plot._predictive import _parts
 
     pn = observations[0]
     bkg = background_of(pn)
-    model = Model()
-    model.add(pn, source_model())
-    model.add(bkg, Powerlaw(alpha=2.0, norm=dist.LogUniform(1e-8, 1e-3)).named("particles"))
-    model.add_background(pn, bkg)
+    particles = Powerlaw(alpha=2.0, norm=dist.LogUniform(1e-8, 1e-3)).named("particles")
+    model = Model().add(pn, source_model()).add(bkg, particles)
+    model.add(pn, particles, pn.background_scale(bkg))
 
-    assert set(_chains(model, pn)) == set(model.forward(components=True)["PN"])
     names, components, background = _parts(model, "PN")
-    assert {"src", "src.powerlaw_1", "PN_bkg", "particles", "particles.powerlaw_1"} <= set(names)
+    assert set(names) == {
+        "src",
+        "src.powerlaw_1",
+        "src.blackbodyrad_1",
+        "particles",
+        "particles.powerlaw_1",
+    }
+    assert set().union(*names.values()) == set(model.forward(components=True)["PN"])
     assert set(components) == {"powerlaw_1", "blackbodyrad_1"}
-    assert names["PN_bkg"] == background == names["particles"]
+    assert names["particles"] == background == ["PN/particles/powerlaw_1"]

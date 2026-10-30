@@ -16,9 +16,9 @@ import pytest
 from test_tabulated import write_table
 
 from jaxspec.model import additive, multiplicative
-from jaxspec.model.abc import SpectralModel
 from jaxspec.model.additive import APEC, Additiveconstant, Blackbodyrad, Gauss, Powerlaw
 from jaxspec.model.multiplicative import Tbabs
+from jaxspec.model.spectral import SpectralModel
 from jaxspec.model.tabulated import ATable, ETable, MTable
 
 GOLDEN = Path(__file__).parent / "golden"
@@ -137,12 +137,16 @@ def test_photon_flux_matches_0_4(name, draw, tables):
     e_low, e_high = _grid(name)
 
     got = model.photon_flux(e_low, e_high, params=params)
-    branches = model.photon_flux(e_low, e_high, params=params, split_branches=True)
+    branches = {}  # a branch per path, those of a component added twice summed
+    for branch, value in model.photon_flux(e_low, e_high, params=params, components=True).items():
+        branches[branch.split("#")[0]] = branches.get(branch.split("#")[0], 0) + value
 
     factor = 2.0 if name == "sub+sub" else 1.0  # 0.4 merged the two copies of ``sub``
     np.testing.assert_allclose(np.asarray(got), factor * flux, rtol=1e-12, atol=0)
 
+    # A branch is named after its additive component, 0.4 named it after its factors too.
     mapping = NAMES["branches"].get(name, {b: [b] for b in old_branches})
+    mapping = {new.split("*")[-1]: old for new, old in mapping.items()}
     assert set(branches) == set(mapping)
     for new, old in mapping.items():
         expected = sum(old_branches[b] for b in old)

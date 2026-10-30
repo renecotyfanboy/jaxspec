@@ -12,7 +12,7 @@ from astropy.io import fits
 
 from jaxspec.data.ogip import DataPHA, DataRMF
 from jaxspec.data.util import data_path_finder
-from jaxspec.forward import RMF, Channels, EnergyGrid, Instrument, Model, Observation, fakeit
+from jaxspec.forward import RMF, Channels, EnergyGrid, Model, Observation, Response, fakeit
 from jaxspec.forward.response import load_response
 from jaxspec.model.additive import Powerlaw
 
@@ -27,7 +27,7 @@ def response(n=N):
     grid = EnergyGrid.from_edges(np.linspace(1.0, 9.0, n + 1))
     channels = Channels(np.arange(n), grid.e_low, grid.e_high)
     matrix = scipy.sparse.eye_array(n, format="csr")
-    return Instrument((grid, RMF(grid=grid, channels=channels, redistribution=matrix)))
+    return Response(None, RMF(grid, channels, matrix))
 
 
 def spectrum(values, column="COUNTS", fmt="J", columns=(), **header):
@@ -71,7 +71,7 @@ def test_a_background_stored_in_the_spectrum_file(tmp_path, compressed):
     np.testing.assert_array_equal(obs.counts, TOTAL)
     np.testing.assert_array_equal(bkg.counts, BACKGROUND)
     assert bkg.background_file is None
-    np.testing.assert_allclose(obs.background_ratio(bkg), 0.025, rtol=1e-12)
+    np.testing.assert_allclose(obs.background_scale(bkg).factor, 0.025, rtol=1e-12)
 
 
 def test_a_spectrum_that_names_no_response_needs_one(tmp_path):
@@ -152,7 +152,7 @@ def test_a_channel_not_grouped_is_a_group_of_its_own(tmp_path, grouping, groups)
 
     obs = Observation.from_file(path, response=response(8))
 
-    assert [list(np.flatnonzero(row)) for row in obs.grouping.toarray()] == groups
+    assert [list(np.flatnonzero(row)) for row in obs.grouping.matrix] == groups
 
 
 def test_data_pha_defaults_to_good_channels_ungrouped():
@@ -164,7 +164,7 @@ def test_data_pha_defaults_to_good_channels_ungrouped():
 
 def test_areascal_scales_the_counts_of_the_source():
     """AREASCAL multiplies the expected counts of the sources (a factor on the effective
-    area), whether the path is added by ``add`` or by hand, and whatever the exposure."""
+    area), whether the path is added by ``add`` or by hand."""
     instrument = response()
     areascal = np.linspace(0.5, 1.0, N)
     full, scaled, by_hand = (
@@ -176,34 +176,27 @@ def test_areascal_scales_the_counts_of_the_source():
     model = Model()
     model.add(full, source)
     model.add(scaled, source)
-    model.add_path(source, instrument, by_hand.exposure, by_hand)
+    model.add_path(source, *instrument, by_hand)
 
     counts = model.forward()
 
-    assert model.parameters["scaled_exposure.factor"].value == scaled.exposure_time == 1e3
+    np.testing.assert_allclose(scaled.exposure.factor, 1e3 * areascal, rtol=1e-15)
+    assert full.exposure.scalar and full.exposure.factor == 1e3
     np.testing.assert_allclose(counts["scaled"], areascal * counts["full"], rtol=1e-12)
     np.testing.assert_allclose(counts["by_hand"], counts["scaled"], rtol=1e-12)
-    np.testing.assert_array_equal(
-        fakeit(model, {"scaled_exposure.factor": scaled.exposure_time}, apply_stat=False)["scaled"],
-        counts["scaled"],
-    )
-
-    model.parameters.fix("full_exposure.factor", "scaled_exposure.factor", value=2e3)
-    counts = model.forward()
-    np.testing.assert_allclose(counts["scaled"], areascal * counts["full"], rtol=1e-12)
+    np.testing.assert_array_equal(fakeit(model, {}, apply_stat=False)["scaled"], counts["scaled"])
 
 
 def test_the_areascal_of_a_modelled_background_cancels():
-    """The AREASCAL of a background with its own model scales its expected counts and
-    divides its ratio to the source: what enters the source does not depend on it."""
+    """The AREASCAL of a background scales its own expected counts only: what its model
+    brings into the source does not depend on it."""
     instrument = response()
 
     def background_counts(areascal):
         obs = observation(instrument, "obs")
         bkg = observation(instrument, "bkg", backscal=10.0, areascal=areascal)
-        model = Model()
-        model.add(bkg, Powerlaw().named("particles"))
-        model.add_background(obs, bkg, "own")
+        particles = Powerlaw().named("particles")
+        model = Model().add(bkg, particles).add(obs, particles, obs.background_scale(bkg))
         return model.forward()["obs"]
 
     np.testing.assert_allclose(

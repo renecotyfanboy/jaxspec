@@ -1,0 +1,260 @@
+"""The graph layer on toy nodes: building, resolving the grids, walking, fusing, compiling."""
+
+import warnings
+
+import jax
+import jax.numpy as jnp
+import networkx as nx
+import numpy as np
+import numpyro.distributions as dist
+import pytest
+
+from jaxspec.graph import (
+    Channels,
+    DataNode,
+    DiagonalNode,
+    EnergyGrid,
+    MatrixNode,
+    Node,
+    Param,
+    Reprojection,
+    arrays,
+    connect,
+    evaluate,
+    fuse,
+    labels,
+    param,
+    parameter_nodes,
+    path_of,
+    plan,
+    resolve,
+)
+from jaxspec.graph.draw import to_dot, to_mermaid
+
+
+class Flat(Node):
+    """A toy source: ``level`` photons per keV, integrated on the grid of each contribution."""
+
+    level: Param = param(1.0)
+
+    source = True
+
+    def apply(self, values, spaces, *, level):
+        return {label: level * (spaces[label].e_high - spaces[label].e_low) for label in values}
+
+
+FINE = EnergyGrid.from_edges(np.linspace(1.0, 10.0, 91), name="fine")
+COARSE = EnergyGrid.from_edges(np.linspace(1.0, 10.0, 10), name="coarse")
+CHANNELS = Channels(np.arange(5), np.linspace(1, 9, 5), np.linspace(2, 10, 5))
+GROUPS = Channels(np.arange(3), np.array([1.0, 4, 7]), np.array([4.0, 7, 10]))
+RNG = np.random.default_rng(0)
+
+
+def instrument(name):
+    """An effective area, a redistribution and a grouping, as an observation has them."""
+    return [
+        DiagonalNode(f"{name}_arf", np.linspace(1.0, 2.0, 9), space=COARSE),
+        MatrixNode(f"{name}_rmf", RNG.random((5, 9)), space=COARSE, output_space=CHANNELS),
+        DiagonalNode(f"{name}_exposure", 1000.0),
+        MatrixNode(f"{name}_grouping", np.kron(np.eye(3), [1, 1])[:, :5], CHANNELS, GROUPS),
+    ]
+
+
+def test_a_source_takes_the_grid_of_the_node_after_it():
+    graph = nx.MultiDiGraph()
+    connect(graph, [Flat(name="src"), *instrument("A"), DataNode("A", GROUPS)], "A/src")
+
+    assert plan(graph) == "A/src: src on 9 bins (coarse)"
+    assert not any(isinstance(node, Reprojection) for node in resolve(graph))
+
+
+def test_a_reprojection_goes_only_between_two_grids():
+    graph, nodes = nx.MultiDiGraph(), instrument("A")
+    on_fine = Node(name="fine", space=FINE)  # a node with a grid of its own
+    connect(graph, [Flat(name="src"), on_fine, *nodes, DataNode("A", GROUPS)], "A/src")
+
+    assert plan(graph) == (
+        "A/src: src on 90 bins (fine), reprojected onto 9 bins (coarse) for A_arf"
+    )
+    flux = evaluate(graph, {"src.level": 2.0})["A"]
+    alone = nx.MultiDiGraph()
+    connect(alone, [Flat(name="src", level=2.0), *nodes, DataNode("A", GROUPS)], "A")
+    # A flat spectrum moves onto the coarse bins exactly.
+    np.testing.assert_allclose(flux, evaluate(alone)["A"], rtol=1e-12)
+
+
+def test_spaces_that_cannot_be_converted_are_refused():
+    graph = nx.MultiDiGraph()
+    other = Channels(np.arange(4), np.ones(4), np.ones(4))
+    *nodes, _ = instrument("A")
+    grouping = MatrixNode("grouping", np.ones((3, 4)), space=other, output_space=GROUPS)
+    connect(graph, [Flat(name="src"), *nodes, grouping, DataNode("A", GROUPS)], "A/src")
+
+    # The exposure, a single number, takes the channels of the grouping after it.
+    with pytest.raises(TypeError, match="A_rmf gives 5 channels, A_exposure takes 4"):
+        resolve(graph)
+
+
+def test_outputs_have_their_own_names():
+    graph = nx.MultiDiGraph()
+    connect(graph, [Flat(name="src"), DataNode("A", COARSE)], "a")
+    connect(graph, [Flat(name="other"), DataNode("A", COARSE)], "b")
+    with pytest.raises(ValueError, match="Two outputs are named 'A'"):
+        resolve(graph)
+
+
+def test_a_path_starts_at_a_source_and_ends_at_an_output():
+    graph = nx.MultiDiGraph()
+    connect(graph, [DiagonalNode("a", 2.0), DataNode("A", COARSE)], "a")
+    with pytest.raises(ValueError, match="does not start at a source"):
+        resolve(graph)
+
+    graph = nx.MultiDiGraph()
+    connect(graph, [Flat(name="src"), DiagonalNode("a", 2.0)], "a")
+    with pytest.raises(ValueError, match="does not end at an output"):
+        resolve(graph)
+
+
+def two_sources():
+    """Two sources through the same instrument into one observation."""
+    graph, nodes, counts = nx.MultiDiGraph(), instrument("A"), DataNode("A", GROUPS)
+    for name, level in (("src", 1.0), ("bkg", 0.1)):
+        connect(graph, [Flat(name=name, level=level), *nodes, counts], name)
+    return graph
+
+
+def test_each_contribution_has_its_entry():
+    graph = two_sources()
+    parts = evaluate(graph, components=True)["A"]
+
+    assert list(parts) == labels(graph) == ["src", "bkg"]
+    np.testing.assert_allclose(parts["src"], 10 * parts["bkg"], rtol=1e-12)
+    np.testing.assert_allclose(parts["src"] + parts["bkg"], evaluate(graph)["A"], rtol=1e-12)
+
+
+def products(fn, *args):
+    """The output shapes of the matrix products of ``fn``."""
+    jaxpr = jax.make_jaxpr(fn)(*args)
+    return [eqn.outvars[0].aval.shape for eqn in jaxpr.eqns if eqn.primitive.name == "dot_general"]
+
+
+def test_a_matrix_multiplies_its_contributions_at_once():
+    graph = two_sources()
+    # One (2, n) product per matrix, whatever the number of contributions.
+    assert products(lambda: evaluate(graph)) == [(2, 5), (2, 3)]
+
+
+def test_the_fused_graph_computes_the_same():
+    graph = two_sources()
+    fused = fuse(graph)
+
+    np.testing.assert_allclose(evaluate(fused)["A"], evaluate(graph)["A"], rtol=1e-12)
+    # The fixed run is one product, shared by both contributions; the exposure, a single
+    # number, comes after it.
+    assert [node.name for node in path_of(fused, "src")] == [
+        "src",
+        "A_arf·A_rmf·A_grouping",
+        "A_exposure",
+        "A",
+    ]
+    assert path_of(fused, "src")[1] is path_of(fused, "bkg")[1]
+    assert products(lambda: evaluate(fused)) == [(2, 3)]
+
+
+def test_runs_of_the_same_content_share_their_node():
+    graph = nx.MultiDiGraph()
+    area = DiagonalNode("arf", np.linspace(1.0, 2.0, 9), space=COARSE)
+    rmf = MatrixNode("rmf", RNG.random((5, 9)), space=COARSE, output_space=CHANNELS)
+    grouping = np.kron(np.eye(3), [1, 1])[:, :5]
+    for name in ("A", "B"):  # two observations, grouped alike
+        mine = MatrixNode(f"{name}_grouping", grouping, CHANNELS, GROUPS)
+        connect(graph, [Flat(name=f"src_{name}"), area, rmf, mine, DataNode(name, GROUPS)], name)
+    fused = fuse(graph)
+
+    assert path_of(fused, "A")[1] is path_of(fused, "B")[1]
+    expected = evaluate(graph)
+    for name, counts in evaluate(fused).items():
+        np.testing.assert_allclose(counts, expected[name], rtol=1e-12)
+
+
+def test_a_run_of_one_node_stays_that_node():
+    graph = nx.MultiDiGraph()
+    tilt = DiagonalNode("tilt", Param(np.ones(9), prior=dist.Uniform(0, 2)), space=COARSE)
+    on_fine = Node(name="fine", space=FINE)
+    connect(graph, [Flat(name="src"), on_fine, tilt, *instrument("A"), DataNode("A", GROUPS)], "A")
+    fused = fuse(graph)
+
+    # The reprojection back from the fine grid is alone before a free factor.
+    names = [node.name for node in path_of(fused, "A")]
+    assert names[:4] == ["src", "fine", "reprojection", "tilt"]
+    assert isinstance(path_of(fused, "A")[2], Reprojection)
+    np.testing.assert_allclose(evaluate(fused)["A"], evaluate(graph)["A"], rtol=1e-12)
+
+
+def test_compiled_code_receives_the_arrays():
+    graph = nx.MultiDiGraph()
+    big = MatrixNode("rmf", RNG.random((300, 9)), space=COARSE, output_space=None)
+    connect(graph, [Flat(name="src"), big, DataNode("A", None)], "A")
+    fused = fuse(graph)
+    previous = jax.config.jax_captured_constants_warn_bytes
+    jax.config.update("jax_captured_constants_warn_bytes", 10_000)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="A large amount of constants")
+            run = jax.jit(lambda values, given: evaluate(fused, values, given)["A"])
+            counts = run({"src.level": 3.0}, arrays(fused))
+            with pytest.raises(UserWarning, match="A large amount of constants"):
+                jax.jit(lambda values: evaluate(fused, values)["A"]).lower({"src.level": 3.0})
+    finally:
+        jax.config.update("jax_captured_constants_warn_bytes", previous)
+    np.testing.assert_allclose(counts, evaluate(fused, {"src.level": 3.0})["A"], rtol=1e-12)
+
+
+def test_the_gradient_follows_the_contributions():
+    graph = fuse(two_sources())
+    given = arrays(graph)
+
+    def total(values):
+        return jnp.sum(evaluate(graph, values, given)["A"])
+
+    values = {"src.level": 1.0, "bkg.level": 0.1}
+    gradient = jax.grad(total)(values)
+    for name in values:
+        step = dict(values, **{name: values[name] + 1e-6})
+        numerical = (total(step) - total(values)) / 1e-6
+        np.testing.assert_allclose(gradient[name], numerical, rtol=1e-6)
+
+
+def test_a_parameter_is_one_node_named_after_the_first_it_feeds():
+    shared = Param(1.0, prior=dist.Uniform(0, 2))
+    graph = nx.MultiDiGraph()
+    connect(graph, [Flat(name="src"), DiagonalNode("a", shared), DataNode("A", COARSE)], "A")
+    connect(graph, [Flat(name="other"), DiagonalNode("b", shared), DataNode("B", COARSE)], "B")
+
+    assert list(parameter_nodes(graph)) == ["src.level", "a.factor", "other.level"]
+    assert parameter_nodes(graph)["a.factor"].param is shared
+    counts = evaluate(graph, {"a.factor": 2.0})
+    np.testing.assert_allclose(counts["B"], 2.0 * np.diff(COARSE.e_low[:2]).item(), rtol=1e-12)
+
+    with pytest.raises(ValueError, match="'src.level'"):
+        connect(graph, [Flat(name="src"), DataNode("C", COARSE)], "C")
+
+
+def test_set_parameters_frees_or_fixes_in_place():
+    source = Flat(name="src")
+    edits = Param.edits
+
+    assert source.set_parameters({"level": dist.Uniform(0, 5)}) is source
+    assert isinstance(source.level.prior, dist.Uniform) and not source.level.fixed
+    source.set_parameters({"level": 3.0})
+    assert source.level.value == 3.0 and source.level.prior is None and source.level.fixed
+    assert Param.edits == edits + 2
+    with pytest.raises(KeyError, match="Did you mean 'level'"):
+        source.set_parameters({"levels": 1.0})
+
+
+def test_drawings_name_every_node():
+    graph = two_sources()
+    for text in (to_dot(graph), to_mermaid(graph)):
+        for node in graph:
+            assert node.name in text

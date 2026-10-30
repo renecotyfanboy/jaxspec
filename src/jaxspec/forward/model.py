@@ -1,14 +1,15 @@
-"""The forward model: a graph of nodes, from spectral models to observations."""
+"""The forward model: the graph from spectral models to the counts of observations, and
+its Poisson likelihood."""
 
 from __future__ import annotations
 
-import itertools
+import copy
+import difflib
+import fnmatch
 import math
 
-from collections.abc import Callable, Mapping
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Literal, NamedTuple
+from collections.abc import Mapping
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -17,329 +18,233 @@ import numpy as np
 import numpyro
 import numpyro.distributions as dist
 
-from jax.typing import ArrayLike
-
-from ..model._graph_util import increment_name, mermaid_label, part_label, spectral_model_mermaid
-from ..model.abc import ModelComponent, SpectralModel
-from ..model.background import Counts
-from ..model.instrument import Scale
-from ..model.node import Node, Param
-from ..model.parameters import Parameters
-from .evaluate import compile_contributions, evaluate, gather
+from ..graph.draw import draw, to_mermaid
+from ..graph.fuse import fuse
+from ..graph.param import Param
+from ..graph.walk import arrays, connect, evaluate, labels, parameter_nodes, plan, resolve
+from ..model.abc import ModelComponent
+from ..model.spectral import SpectralModel
 from .observation import Observation
-from .response import Instrument
-
-_FALLBACK = {SpectralModel: "model", Observation: "obs"}
-# Mermaid shapes of the nodes drawn alone: cylinder, subroutine, parallelogram, stadium.
-_SHAPES = {Observation: "[({})]", Instrument: "[[{}]]", Scale: "[/{}/]", Counts: "([{}])"}
-
-
-class _Compiled(NamedTuple):
-    """The compiled evaluation of a model, for one version of its parameter table."""
-
-    key: tuple
-    arrays: dict
-    run: Callable  # the evaluation, not compiled
-    jitted: Callable
-    cache: dict  # what _jit compiled
 
 
 class Model:
-    """A forward model: spectral models seen by instruments, ending at observations.
+    """A forward model: the graph from spectral models to the counts of observations.
 
-    Nodes are added path by path; ``graph`` is the resulting ``networkx.MultiDiGraph``,
-    whose edges are keyed by the label of their path. Every observation reached by a
-    path is one Poisson factor of the likelihood.
+    Each contribution is a path from a source to an observation: a spectral model gives
+    one per additive component. The edges of a path are keyed by its label, ``<obs>/<model>``
+    then the branch of the component, and a node computes each contribution going
+    through it once per space, matrices for all at once.
 
     ```python
     model = Model()
-    model.add_path(src, obs.response, obs.exposure, obs)
-    model.add(obs2, src)  # the same with obs2's header response
-    model.forward({"src.powerlaw_1.alpha": 1.8})  # {"PN": ..., "MOS": ...}
+    model.add(pn, src)                                    # src through pn's response
+    model.add(pn_bkg, bkg)                                # a background in its region
+    model.add(pn, bkg, pn.background_scale(pn_bkg))       # and in the source's
+    model.set_parameters({"src.powerlaw_1.alpha": dist.Uniform(0, 5)})
     ```
-
-    Parameters:
-        n_points: Quadrature points per energy bin for spectral models.
-        sparse: Store the response operators as sparse matrices.
     """
 
-    def __init__(self, *, n_points: int = 2, sparse: bool = False):
+    def __init__(self):
         self.graph = nx.MultiDiGraph()
-        self.n_points = n_points
-        self.sparse = sparse
-        self._parameters = Parameters([])
-        self._compiled = None
+        self._models: dict[str, SpectralModel] = {}  # the spectral models, by name
+        self._fallback: dict[SpectralModel, SpectralModel] = {}  # unnamed -> named model_<n>
+        self._alone: dict[ModelComponent, SpectralModel] = {}  # a component as a model
+        self._reset()
 
-    # --- building ---------------------------------------------------------------
+    def _reset(self):
+        self._evaluated = None
+        self._arrays = None
+        self._compiled = {}
 
-    def add_path(self, *nodes: Node, label: str | None = None) -> None:
-        """Add a path of nodes, from a source to the observation it ends at.
+    # --- building -----------------------------------------------------------------
 
-        Each node must accept what the previous one produces (a spectral model, a
-        flux on a grid, counts per channel): a ``TypeError`` names the first that does
-        not. ``None`` nodes are skipped.
+    def add_path(self, *nodes, label: str | None = None) -> Model:
+        """Add the paths from a source to an observation.
+
+        A spectral model (or a component) at the start gives one path per additive
+        component, labelled ``<label>/<branch>``. An observation at the end adds its
+        exposure and its grouping. ``None`` nodes are skipped. Nothing is added when the
+        paths are refused.
         """
-        nodes = tuple(node for node in nodes if node is not None)
-        if len(nodes) < 2 or not isinstance(nodes[-1], Observation):
-            raise TypeError("A path goes from a source to the observation it ends at.")
-        if isinstance(nodes[0], ModelComponent):
-            nodes = (self._wrapper(nodes[0]), *nodes[1:])
-        space = None
-        for node in nodes:
-            try:
-                space = node.output_space(space)
-            except TypeError as error:
-                raise TypeError(f"Cannot add {self._describe(node)} to this path: {error}")
+        nodes = [node for node in nodes if node is not None]
+        if len(nodes) < 2:
+            raise ValueError("A path goes from a source to an output.")
+        first, *middle, last = nodes
+        if isinstance(first, ModelComponent):  # one model of it, however often it is added
+            first = self._alone.setdefault(first, SpectralModel.from_component(first))
+        tail = [last.exposure, last.grouping, last] if isinstance(last, Observation) else [last]
+        if isinstance(first, SpectralModel):
+            first = self._named(first)
+            label = label or f"{last.name}/{first.name}"
+            paths = {f"{label}/{b}": [*path, *middle, *tail] for b, path in first.paths.items()}
+        else:
+            label = label or f"{last.name}/{first.name}"
+            paths = {label: [first, *middle, *tail]}
 
-        with self._atomic():
-            for node in nodes:
-                if node not in self.graph:
-                    self.graph.add_node(node, name=self._new_name(node))
-            label = label or f"{self.name(nodes[-1])}/{self.name(nodes[0])}"
-            if any(k == label for *_, k in self.graph.edges(keys=True)):
-                raise ValueError(f"A path labelled {label!r} already exists; pass another label.")
-            self.graph.add_edges_from((u, v, label) for u, v in itertools.pairwise(nodes))
-            if not nx.is_directed_acyclic_graph(self.graph):
-                raise ValueError(f"The path {label!r} would create a cycle.")
-            self._changed()
+        known = set(labels(self.graph))
+        for name in paths:
+            if name in known:
+                raise ValueError(f"The path {name!r} is already in the model.")
+        trial = self.graph.copy()
+        trial.graph["parameters"] = dict(self.graph.graph.get("parameters", {}))
+        for name, path in paths.items():
+            connect(trial, path, name)
+        if not nx.is_directed_acyclic_graph(trial):
+            raise ValueError(f"The path {label!r} would make a cycle.")
+        self.graph = trial
+        if isinstance(first, SpectralModel):
+            self._models[first.name] = first
+        self._reset()
+        return self
 
-    def _wrapper(self, component: ModelComponent) -> SpectralModel:
-        """The spectral model of ``component`` alone: the one in the graph, if any, so that
-        the component is one source however many times it is added."""
-        for node in self.graph:
-            if isinstance(node, SpectralModel) and node.name is None:
-                if list(node.components.values()) == [component]:
-                    return node
-        return SpectralModel.from_component(component)
+    def add(self, observation: Observation, source, *nodes, label: str | None = None) -> Model:
+        """Add the paths of ``source`` (a spectral model or a component) through the
+        response of ``observation`` into it, with ``nodes`` after the response."""
+        if observation.response is None:
+            raise ValueError(f"{observation.name} has no response: use add_path.")
+        return self.add_path(source, *observation.response, *nodes, observation, label=label)
 
-    @contextmanager
-    def _atomic(self):
-        """Undo the changes made to the graph inside if one of them raises."""
-        graph = self.graph.copy()
-        try:
-            yield
-        except BaseException:
-            self.graph = graph
-            self._changed()
-            raise
-
-    def add(self, obs: Observation, source, response=None, *, label=None):
-        """Add ``source`` to ``obs`` through ``response``.
-
-        ``response`` is ``obs.response`` by default, or another
-        [`Instrument`][jaxspec.forward.response.Instrument], e.g. with effects, or the
-        tuple of nodes between the source and the exposure.
-        """
-        response = obs.response if response is None else response
-        if response is None:
-            raise ValueError(f"{self._describe(obs)} has no response: pass response=...")
-        if not isinstance(source, Node):
-            raise TypeError(f"{source!r} is not a node.")
-        middle = response if isinstance(response, tuple) else (response,)
-        self.add_path(source, *middle, obs.exposure, obs, label=label)
-
-    def add_background(
-        self, obs: Observation, bkg: Observation, mode: Literal["own", "fixed"] | None = "own"
-    ):
-        """Add a background observation to ``obs``.
-
-        - ``"own"``: ``bkg`` is modelled by its own paths and its expected counts, scaled
-          to ``obs`` channel by channel, enter ``obs``.
-        - ``None``: one latent count per group of ``obs``, fitted to the background counts
-          regrouped like ``obs``. Their weak prior, exponential with the measured counts + 1
-          as mean, leaves the measured counts to constrain them.
-        - ``"fixed"``: the measured background, regrouped like ``obs``, as a fixed
-          expectation.
-        """
-        if bkg.channels != obs.channels:
-            raise ValueError("The background and the source must share their channels.")
-        if mode not in ("own", "fixed", None):
-            raise ValueError(f"mode must be 'own', 'fixed' or None, got {mode!r}.")
-        with self._atomic():
-            if obs not in self.graph:
-                self.graph.add_node(obs, name=self._new_name(obs))
-            base = f"{self.name(obs)}_background"
-            ratio = obs.background_ratio(bkg)
-            if mode == "own":
-                self.add_path(bkg, Scale(factor=ratio, name=f"{base}_ratio"), obs)
-                return
-
-            group_size = obs.grouping.sum(axis=1)
-            counts = obs.grouping @ bkg.counts
-            ratio = Scale(factor=(obs.grouping @ ratio) / group_size, name=f"{base}_ratio")
-            if mode == "fixed":
-                self.add_path(Counts(counts, obs.groups, name=base), ratio, obs)
-                return
-
-            prior = dist.Exponential(rate=1.0 / (counts + 1.0))
-            latent = Counts(Param(counts + 1.0, prior), obs.groups, name=base)
-            # The measured counts, grouped like the source, are the likelihood factor that
-            # constrains the latent counts.
-            measured = Observation(
-                counts, obs.groups, exposure=bkg.exposure_time, name=bkg.name or f"{base}_data"
-            )
-            self.add_path(latent, ratio, obs)
-            self.add_path(latent, measured)
+    def _named(self, model: SpectralModel) -> SpectralModel:
+        """The model under its own name, or ``model_<n>``; one model per name."""
+        if model.name is None:
+            if model not in self._fallback:
+                self._fallback[model] = model.named(f"model_{len(self._fallback) + 1}")
+            model = self._fallback[model]
+        known = self._models.get(model.name)
+        if known is not None and known is not model:
+            raise ValueError(f"Two different models are named {model.name!r}.")
+        return model
 
     def copy(self) -> Model:
-        """The same nodes, in a graph and a parameter table that evolve apart."""
-        new = Model(n_points=self.n_points, sparse=self.sparse)
-        new.graph = self.graph.copy()
-        new._parameters = Parameters(new._owners())
-        new._parameters.carry_over(self._parameters)
-        return new
+        """A model of the same graph, to which paths can be added apart. Its nodes and its
+        parameters are the same objects: setting a parameter sets it in both."""
+        twin = copy.copy(self)
+        twin.graph = self.graph.copy()
+        twin.graph.graph["parameters"] = dict(self.graph.graph.get("parameters", {}))
+        twin._models, twin._fallback = dict(self._models), dict(self._fallback)
+        twin._alone = dict(self._alone)
+        twin._reset()
+        return twin
 
-    # --- names -----------------------------------------------------------------
-
-    def name(self, node: Node) -> str:
-        return self.graph.nodes[node]["name"]
-
-    def _describe(self, node: Node) -> str:
-        return f"{type(node).__name__} {node.name!r}" if node.name else type(node).__name__
-
-    def _new_name(self, node: Node) -> str:
-        taken = {data["name"] for _, data in self.graph.nodes(data=True)}
-        name = node.name
-        if name is not None:
-            if name in taken or not name or "." in name:
-                raise ValueError(f"Node names must be unique, non-empty and dot-free: {name!r}.")
-            return name
-        base = next(
-            (v for k, v in _FALLBACK.items() if isinstance(node, k)), type(node).__name__.lower()
-        )
-        return increment_name(f"{base}_1", taken)
-
-    # --- parameters ------------------------------------------------------------
+    # --- what is in it --------------------------------------------------------------
 
     @property
-    def parameters(self) -> Parameters:
-        """The parameter table: priors, fixed values, links and shared parameters."""
-        return self._parameters
+    def parameters(self) -> dict[str, Param]:
+        """The parameters, by name: ``<model>.<component>.<parameter>`` for a component,
+        ``<node>.<argument>`` for another node."""
+        return {name: node.param for name, node in parameter_nodes(self.graph).items()}
+
+    def set_parameters(self, values: Mapping[str, Any]) -> Model:
+        """Free (a distribution) or fix (a number, an array) parameters, by name or by
+        pattern (``"*.norm"``), in place."""
+        parameters = self.parameters
+        for key, value in values.items():
+            names = fnmatch.filter(parameters, key) if any(c in key for c in "*?[") else [key]
+            if not names or names[0] not in parameters:
+                raise KeyError(_unknown(key, parameters))
+            for name in names:
+                parameters[name].set(value)
+        return self
 
     @property
     def observations(self) -> dict[str, Observation]:
-        """The observations receiving at least one path: the factors of the likelihood."""
-        return {
-            self.name(n): n
-            for n in self.graph
-            if isinstance(n, Observation) and self.graph.in_degree(n)
-        }
+        """The observations, by name: the factors of the likelihood."""
+        return {node.name: node for node in self.graph if isinstance(node, Observation)}
 
     @property
-    def _spectral_models(self) -> dict[str, SpectralModel]:
-        """The spectral models of the graph, by name."""
-        return {self.name(n): n for n in self.graph if isinstance(n, SpectralModel)}
+    def spectral_models(self) -> dict[str, SpectralModel]:
+        """The spectral models, by name."""
+        return dict(self._models)
 
-    def _owners(self):
-        for node in self.graph:
-            name = self.name(node)
-            if isinstance(node, SpectralModel | Instrument):
-                yield from node.owners(prefix=f"{name}.")
-            elif node.params():
-                yield name, node
+    def plan(self) -> str:
+        """The grid each source is evaluated on, and the reprojections on the way."""
+        return plan(self.graph)
 
-    def _changed(self):
-        self._parameters.rebuild(self._owners())
+    def draw(self, parameters: bool = True):
+        """Draw the graph with graphviz (its ``dot`` program must be installed)."""
+        return draw(self.graph, parameters)
 
-    # --- evaluation ------------------------------------------------------------
+    def to_mermaid(self, parameters: bool = True) -> str:
+        """The graph as a mermaid flowchart."""
+        return to_mermaid(self.graph, parameters)
 
-    def _compile(self):
-        key = (self._parameters.version, self.n_points, self.sparse)
-        if self._compiled is not None and self._compiled.key == key:
-            return self._compiled
-        table, n_points, sparse = self._parameters, self.n_points, self.sparse
-        # On the host even when first called from a trace, so that no tracer is cached.
-        with jax.ensure_compile_time_eval():
-            fixed = table.fixed_values()
-            names = {node: self.name(node) for node in self.graph}
-            shapes = _shapes(table)
-            contributions = compile_contributions(self.graph, names, fixed, shapes)
-            arrays, statics = gather(contributions, self.observations, fixed, shapes, sparse=sparse)
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        # Markdown renderers that know mermaid (JupyterLab 4.1+, nbconvert) draw the graph.
+        mermaid = f"```mermaid\n{self.to_mermaid(parameters=False)}\n```"
+        return {"text/markdown": mermaid, "text/plain": repr(self)}
 
-        def run(arrays, slots, components=False):
-            values = table.by_param(slots)
-            return evaluate(
-                contributions, statics, arrays, values, n_points=n_points, components=components
-            )
+    # --- evaluation -------------------------------------------------------------------
 
-        self._compiled = _Compiled(key, arrays, run, jax.jit(run, static_argnames="components"), {})
-        return self._compiled
-
-    def __getstate__(self):
-        # The compiled evaluation is keyed by the identity of the nodes: a copy (deepcopy,
-        # pickle) compiles its own.
-        return self.__dict__ | {"_compiled": None}
-
-    def _jit(self, fn, key=None):
-        """``fn`` compiled once per compilation of the model, and per ``key``."""
-        cache = self._compile().cache
-        if (fn.__name__, key) not in cache:
-            cache[fn.__name__, key] = jax.jit(fn)
-        return cache[fn.__name__, key]
+    @property
+    def evaluated(self) -> nx.MultiDiGraph:
+        """The graph walked by `forward`: resolved, its fixed linear nodes fused."""
+        if self._evaluated is None:
+            self._evaluated = fuse(resolve(self.graph))
+        return self._evaluated
 
     @property
     def arrays(self) -> dict:
-        """The arrays of an evaluation (operators, component tables, observed counts).
+        """The arrays of an evaluation: those of the nodes, and the observed counts.
 
-        Pass them as an argument of anything compiled around ``forward``: an array
-        closed over is embedded in the compiled program instead.
+        Pass them as an argument of anything compiled around `forward`: an array closed
+        over is embedded in the compiled program instead.
         """
-        return self._compile().arrays
+        if self._arrays is None:
+            with jax.ensure_compile_time_eval():
+                data = {n: jnp.asarray(obs.grouped_counts) for n, obs in self.observations.items()}
+            self._arrays = {"nodes": arrays(self.evaluated), "data": data}
+        return self._arrays
 
-    def forward(
-        self,
-        values: Mapping[str, ArrayLike] | None = None,
-        arrays: dict | None = None,
-        *,
-        components: bool = False,
-        strict: bool = True,
-    ):
+    def forward(self, values: Mapping[str, Any] | None = None, arrays=None, *, components=False):
         """Expected counts per observation, ``{name: counts per group}``.
 
         Parameters:
-            values: Parameter values by name (aliases accepted); missing ones take their
-                fixed or initial value, and a fixed one can only be given its own.
-            arrays: ``model.arrays``, as received by a compiled function.
-            components: Return ``{obs: {path label: {branch: counts}}}`` instead; a path
-                starting at counts (a latent or fixed background) gives them directly.
-                Through an effect on the rate (e.g. pile-up), each branch receives its
-                share, energy bin by energy bin, of what the detector records.
-            strict: Refuse unknown names; otherwise they are ignored.
+            values: Parameter values by name; the others take the value of their Param.
+            arrays: ``model.arrays``, as a compiled function receives them.
+            components: ``{name: {label: counts}}`` instead, one entry per contribution.
         """
-        compiled = self._compile()
-        slots = self._parameters.values(values, strict=strict)
-        return compiled.jitted(
-            compiled.arrays if arrays is None else arrays, slots, components=components
-        )
+        arrays = self.arrays if arrays is None else arrays
+        counts = evaluate(self.evaluated, self._values(values), arrays["nodes"], components)
+        if components:
+            return counts
+        # A Poisson rate must be positive.
+        return {name: jnp.maximum(rate, 1e-6) for name, rate in counts.items()}
 
-    # --- inference ---------------------------------------------------------------
+    def _values(self, values: Mapping[str, Any] | None) -> dict[str, Any]:
+        """The value of every parameter: given, or that of its Param."""
+        parameters = self.parameters
+        values = {} if values is None else values
+        for name in values:
+            if name not in parameters:
+                raise KeyError(_unknown(name, parameters))
+        return {name: values.get(name, param.value) for name, param in parameters.items()}
+
+    # --- inference --------------------------------------------------------------------
 
     def numpyro_model(self, arrays=None, observed: bool = True):
-        """The generated NumPyro model: one site per free parameter, one factor per observation.
+        """The NumPyro model: one site per free parameter, one factor per observation.
 
         Pass ``model.arrays`` as ``arrays`` (the fitters do), so that they stay arguments
         of the compiled potential.
         """
-        table = self._parameters
-        table.check_inference()
-        compiled = self._compile()
-        arrays = compiled.arrays if arrays is None else arrays
-
-        slots = table.values(
-            {
-                n: numpyro.sample(n, _shaped(table[n].prior, _row_shape(table[n])))
-                for n in table.free
-            }
-        )
-        for name in table.linked:
-            numpyro.deterministic(name, slots[name])
-
-        values = table.by_param(slots)
-        for name, node in self._spectral_models.items():
-            for key, value in node.derived(values).items():
+        parameters = self.parameters
+        unset = [n for n, p in parameters.items() if p.prior is None and not p.fixed]
+        if unset:
+            raise ValueError(
+                f"Neither prior nor fixed value for {unset}: set them before inference, "
+                "e.g. with model.set_parameters."
+            )
+        arrays = self.arrays if arrays is None else arrays
+        values = {
+            name: p.value if p.prior is None else numpyro.sample(name, _shaped(p.prior, _shape(p)))
+            for name, p in parameters.items()
+        }
+        by_param = {parameters[name]: value for name, value in values.items()}
+        for name, model in self._models.items():
+            for key, value in model.derived(by_param).items():
                 numpyro.deterministic(f"derived.{name}.{key}", value)
 
-        for name, rate in compiled.run(arrays, slots).items():
+        for name, rate in self.forward(values, arrays).items():
             with numpyro.plate(f"observed_plate.{name}", rate.shape[-1]):
                 numpyro.sample(
                     f"observed.{name}",
@@ -347,16 +252,15 @@ class Model:
                     obs=arrays["data"][name] if observed else None,
                 )
 
-    # --- external samplers ------------------------------------------------------
-
     @property
     def parameter_names(self) -> list[str]:
-        """The free parameters, sorted: the coordinates of ``array_to_dict``."""
-        return sorted(self._parameters.free)
+        """The free parameters, sorted: the coordinates of `array_to_dict`."""
+        return sorted(name for name, p in self.parameters.items() if p.prior is not None)
 
     def array_to_dict(self, theta) -> dict:
-        """Split a flat vector of free parameters (ordered by ``parameter_names``)."""
-        shapes = {name: _row_shape(self._parameters[name]) for name in self.parameter_names}
+        """Split a flat vector of free parameters (ordered by `parameter_names`)."""
+        parameters = self.parameters
+        shapes = {name: _shape(parameters[name]) for name in self.parameter_names}
         splits = np.cumsum([math.prod(shape) for shape in shapes.values()])[:-1]
         return {
             name: part.reshape(shape)
@@ -364,7 +268,7 @@ class Model:
         }
 
     def dict_to_array(self, values: dict):
-        """Pack free parameter values into a flat vector ordered by ``parameter_names``."""
+        """Pack free parameter values into a flat vector ordered by `parameter_names`."""
         return jnp.concatenate([jnp.ravel(values[name]) for name in self.parameter_names])
 
     def log_likelihood(self, values: dict, arrays=None, *, per_obs: bool = False):
@@ -393,12 +297,25 @@ class Model:
         return jnp.where(jnp.isnan(log_prob), -jnp.inf, log_prob)
 
     def _free_values(self, values: dict) -> dict:
-        """``values`` by canonical name, checked to give every free parameter."""
-        values = self._parameters.normalise(values)
-        missing = [name for name in self._parameters.free if name not in values]
+        """``values``, checked to give every free parameter and nothing unknown."""
+        parameters = self.parameters
+        for name in values:
+            if name not in parameters:
+                raise KeyError(_unknown(name, parameters))
+        missing = [name for name in self.parameter_names if name not in values]
         if missing:
             raise ValueError(f"No value for {missing}: give every free parameter.")
-        return values
+        return {name: values[name] for name in self.parameter_names}
+
+    def _jit(self, fn, key=None):
+        """``fn`` compiled, kept under its name and ``key`` until the graph changes or a
+        parameter is set: its priors and fixed values are part of the compiled code. A new
+        function each time, so that jax traces it again rather than reuse what it traced of
+        ``fn``."""
+        key = (fn.__name__, key, Param.edits)
+        if key not in self._compiled:
+            self._compiled[key] = jax.jit(lambda *args: fn(*args))
+        return self._compiled[key]
 
     def prior_samples(self, key=None, num_samples: int = 100) -> dict:
         """Draws of the free parameters and the deterministic sites from the prior."""
@@ -408,62 +325,22 @@ class Model:
         )
         return {k: v for k, v in draws.items() if not k.startswith("observed.")}
 
-    # --- display -----------------------------------------------------------------
-
-    def to_mermaid(self, file: str | None = None) -> str | None:
-        """The graph in mermaid syntax, one arrow per pair of connected nodes.
-
-        Spectral models are drawn with their components, and instruments with their
-        effects. In a notebook, displaying the model draws this graph.
-
-        Parameters:
-            file: The file to write the mermaid code to.
-
-        Returns:
-            The mermaid code, or ``None`` when it is written to ``file``.
-        """
-        graph = self.graph
-        # Nodes grouped by the observation they lead to, which untangles the layout.
-        order = {}
-        topological = list(nx.topological_sort(graph))
-        for sink in (n for n in graph if not graph.out_degree(n)):
-            upstream = nx.ancestors(graph, sink) | {sink}
-            order.update(dict.fromkeys(n for n in topological if n in upstream))
-
-        ids, exits, lines = {}, {}, ["flowchart LR"]
-        for i, node in enumerate(order):
-            ids[node] = node_id = f"n{i}"
-            label = mermaid_label(self.name(node))
-            if isinstance(node, SpectralModel):
-                parts, exits[node] = spectral_model_mermaid(node, f"{node_id}_")
-            elif isinstance(node, Instrument) and node.effects:
-                parts = [
-                    f"{node_id}_{j}({mermaid_label(part_label(name, effect))})"
-                    for j, (name, effect) in enumerate(node.effects.items())
-                ]
-            else:
-                shape = next((s for t, s in _SHAPES.items() if isinstance(node, t)), "[{}]")
-                lines.append(f"    {node_id}{shape.format(label)}")
-                continue
-            lines += [f"    subgraph {node_id} [{label}]", *(f"        {p}" for p in parts)]
-            lines.append("    end")
-        lines += [
-            f"    {exits.get(u, ids[u])} --> {ids[v]}" for u in order for v in graph.successors(u)
-        ]
-
-        code = "\n".join(lines)
-        if file is None:
-            return code
-        Path(file).write_text(code + "\n")
-
-    def _repr_mimebundle_(self, include=None, exclude=None):
-        # Markdown renderers that know mermaid (JupyterLab 4.1+, nbconvert) draw the graph.
-        return {"text/markdown": f"```mermaid\n{self.to_mermaid()}\n```", "text/plain": repr(self)}
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.update(_evaluated=None, _arrays=None, _compiled={})
+        return state
 
 
-def _row_shape(row: Param) -> tuple:
-    """The shape of a free row: of its value, or of its prior when it has none."""
-    return np.shape(row.value) if row.value is not None else tuple(row.prior.shape())
+def _unknown(name: str, known) -> str:
+    close = difflib.get_close_matches(name, list(known), n=1)
+    return f"The model has no parameter {name!r}." + (
+        f" Did you mean {close[0]!r}?" if close else ""
+    )
+
+
+def _shape(param: Param) -> tuple:
+    """The shape of a parameter: of its value, or of its prior when it has none."""
+    return np.shape(param.value) if param.value is not None else tuple(param.prior.shape())
 
 
 def _shaped(prior, shape: tuple):
@@ -473,24 +350,12 @@ def _shaped(prior, shape: tuple):
     return prior.expand(batch).to_event(len(batch))
 
 
-def _shapes(table: Parameters) -> dict[Param, tuple]:
-    """The shape of the value of every node Param in ``table``, links included; a free row
-    with no value has the shape of its prior.
-
-    Computed on the host, from the current values, so that links need not be traceable.
-    """
-    missing = {n: np.zeros(_row_shape(table[n])) for n in table.free if table[n].value is None}
-    values = table.values(missing)
-    return {param: np.shape(value) for param, value in table.by_param(values).items()}
-
-
 def fakeit(model: Model, values: dict, *, rng_key: int = 0, apply_stat: bool = True) -> dict:
     """Simulated counts of every observation, for one or many parameter sets.
 
-    Values may carry leading batch axes (the same for all); missing parameters take
-    their fixed or initial value, and a fixed one can only be given its own. Linked
-    parameters and derived quantities, outputs among prior or posterior draws, are
-    ignored. Each observation draws its own Poisson noise.
+    Values may carry leading batch axes, the same for all; missing parameters take their
+    value. Derived quantities, among prior or posterior draws, are ignored. Each
+    observation draws its own Poisson noise.
 
     Parameters:
         model: The forward model.
@@ -498,23 +363,18 @@ def fakeit(model: Model, values: dict, *, rng_key: int = 0, apply_stat: bool = T
         rng_key: Seed of the Poisson noise.
         apply_stat: Draw Poisson counts (integers) instead of returning expected counts.
     """
-    table = model.parameters
-    aliases, linked = table.aliases, set(table.linked)
-    given = {
-        k: v
-        for k, v in values.items()
-        if aliases.get(k) not in linked and (k in aliases or not k.startswith("derived."))
-    }
-    values = table.normalise(given)
+    parameters = model.parameters
+    given = {k: v for k, v in values.items() if not k.startswith("derived.")}
+    for name in given:
+        if name not in parameters:
+            raise KeyError(_unknown(name, parameters))
     forward = model.forward
     if given:
-        # The batch shape is read before the fixed rows are dropped, as they may be all
-        # that carries it.
         name, value = next(iter(given.items()))
         shape = np.shape(value)
-        for n in reversed(shape[: len(shape) - len(_row_shape(table[name]))]):
+        for n in reversed(shape[: len(shape) - len(_shape(parameters[name]))]):
             forward = jax.vmap(forward, axis_size=n)
-    expected = forward({k: jnp.asarray(v) for k, v in values.items()})
+    expected = forward({k: jnp.asarray(v) for k, v in given.items()})
     if not apply_stat:
         return expected
     keys = jax.random.split(jax.random.key(rng_key), len(expected))

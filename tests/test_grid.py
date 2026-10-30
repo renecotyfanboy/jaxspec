@@ -1,12 +1,12 @@
-"""Energy grids and channels: validation, host-side bounds, redistribution."""
+"""Energy grids and channels: validation, host-side bounds, grids in ln E, reprojections."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jaxspec.forward.grid import Channels, EnergyGrid, redistribute
-from jaxspec.model.node import MODEL
+from jaxspec.graph.node import Reprojection
+from jaxspec.graph.space import Channels, EnergyGrid, LogGrid, log_grid, redistribute
 
 
 @pytest.mark.parametrize(
@@ -32,40 +32,51 @@ def test_bins_keep_host_arrays_and_contiguity():
     assert not EnergyGrid(np.array([1.0, 3.0]), np.array([2.0, 4.0])).contiguous
 
 
-def test_grid_space_rules():
+def test_grids_compare_by_identity_and_by_their_bins():
     grid = EnergyGrid.from_edges(np.linspace(1.0, 2.0, 5))
     other = EnergyGrid.from_edges(np.linspace(1.0, 2.0, 5))
 
-    assert grid.output_space(MODEL) is grid
-    assert grid.output_space(other) is grid
+    assert grid != other and len({grid, other}) == 2
     assert grid.same_bins(other) and not grid.same_bins(EnergyGrid.from_edges([1.0, 2.0]))
-    with pytest.raises(TypeError):
-        grid.output_space(Channels(np.arange(2), np.zeros(2), np.ones(2)))
 
 
-def test_redistribute_preserves_the_integral():
+def test_a_grid_in_ln_e_keeps_its_step_and_reaches_what_moves_into_it():
+    grid = EnergyGrid.from_edges(np.geomspace(1.0, 10.0, 101))
+    wide = log_grid(grid, -0.01, 0.02, oversample=2)
+
+    np.testing.assert_allclose(wide.step, np.log(10.0) / 100 / 2, rtol=1e-12)
+    assert wide.e_low[0] <= grid.e_low[0] * np.exp(-0.02)
+    assert wide.e_high[-1] >= grid.e_high[-1] * np.exp(0.01)
+    np.testing.assert_allclose(np.diff(np.log(wide.e_low)), wide.step, rtol=1e-9)
+    # On a grid in ln E, the step is kept.
+    assert log_grid(LogGrid(1e-3, 0, 100), 0.0, 0.0).step == 1e-3
+
+
+def test_a_reprojection_preserves_the_integral():
     edges = np.linspace(0.5, 10.0, 201)
     source = EnergyGrid.from_edges(edges)
     target = EnergyGrid.from_edges(edges[10:190:5])  # coarser bins on source edges
     flux = jnp.asarray(np.random.default_rng(0).uniform(size=200))
 
-    moved = target.redistribute(flux, source)
+    moved = Reprojection(source, target).f(flux)
 
     np.testing.assert_allclose(
         np.asarray(moved), np.asarray(flux[10:185]).reshape(-1, 5).sum(axis=1), rtol=1e-10
     )
-    np.testing.assert_array_equal(
+    np.testing.assert_allclose(
         np.asarray(moved),
         np.asarray(redistribute(flux, source.e_low, source.e_high, target.e_low, target.e_high)),
+        rtol=1e-12,
     )
 
 
-def test_redistribute_leaves_the_gaps_of_the_source_empty():
+def test_a_reprojection_leaves_the_gaps_of_the_source_empty():
     source = EnergyGrid(np.r_[1.0, 1.5, 3.0, 3.5], np.r_[1.5, 2.0, 3.5, 4.0])
     target = EnergyGrid.from_edges(np.arange(1.0, 4.01, 0.5))
+    reprojection = Reprojection(source, target)
 
-    moved = target.redistribute(jnp.ones(4), source)
-    gradient = jax.grad(lambda flux: target.redistribute(flux, source).sum())(jnp.ones(4))
+    moved = reprojection.f(jnp.ones(4))
+    gradient = jax.grad(lambda flux: reprojection.f(flux).sum())(jnp.ones(4))
 
     np.testing.assert_allclose(np.asarray(moved), [1, 1, 0, 0, 1, 1], atol=1e-15)
     np.testing.assert_array_equal(np.asarray(gradient), np.ones(4))

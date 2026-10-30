@@ -22,9 +22,9 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 
-from ._energy_bins import EnergyBins
+from ..graph.param import Param, param, param_set, to_param
+from ..graph.space import EnergyBins
 from .abc import AdditiveComponent, ModelComponent, MultiplicativeComponent
-from .node import Param, param, param_set, to_param
 
 
 @dataclass(frozen=True, eq=False)

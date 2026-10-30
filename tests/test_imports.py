@@ -108,6 +108,7 @@ def test_every_module_imports():
 
 # The subpackages each one may not import.
 FORBIDDEN = {
+    "graph": {"data", "model", "forward", "fit", "result", "plot", "util"},
     "data": {"model", "forward", "fit", "result", "plot"},
     "model": {"data", "forward", "fit", "result", "plot"},
     "forward": {"fit", "result", "plot"},

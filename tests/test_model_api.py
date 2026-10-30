@@ -4,12 +4,12 @@ used by the fitters and by external samplers."""
 import jax
 import jax.numpy as jnp
 import numpy as np
-import numpyro
 import pytest
 
-from conftest import joint_model, source_model, split_model
+from conftest import joint_model, source_model
 
-from jaxspec.forward import Model, Observation
+from jaxspec.forward import Model
+from jaxspec.graph import DiagonalNode, Param, to_param
 from jaxspec.model.additive import Powerlaw
 
 VALUES = {
@@ -21,19 +21,9 @@ VALUES = {
 }
 
 
-def half(x):
-    return 0.5 * x
-
-
 @pytest.fixture(scope="module")
 def model(observations):
     return joint_model(observations)
-
-
-@pytest.fixture(scope="module")
-def pn_background(observations):
-    pn = observations[0]
-    return Observation.from_file(pn.background_file, response=pn.response, name="PN_bkg")
 
 
 def test_log_likelihood_is_the_sum_over_observations(model):
@@ -68,17 +58,6 @@ def test_densities_check_their_names(model):
             density(missing | {"src.tbabs_1.NH": 0.2})
         with pytest.raises(ValueError, match=r"No value for \['src.powerlaw_1.norm'\]"):
             density(missing)
-        with pytest.raises(ValueError, match="'PN_exposure.factor' is fixed"):
-            density(VALUES | {"PN_exposure.factor": 1.0})
-
-
-def test_densities_accept_aliases(observations):
-    model = split_model(observations[:2])
-    values = VALUES | {"src_MOS1.powerlaw_1.norm": 2e-4}
-    aliased = {k.replace("src.tbabs", "src_MOS1.tbabs"): v for k, v in values.items()}
-
-    assert model.log_likelihood(aliased) == model.log_likelihood(values)
-    assert model.log_posterior_prob(aliased) == model.log_posterior_prob(values)
 
 
 def test_parameter_names_are_the_sorted_free_parameters(model):
@@ -109,51 +88,6 @@ def test_densities_jit_and_vmap_over_flat_vectors(model):
     np.testing.assert_allclose(batched[0], model.log_posterior_prob(VALUES), rtol=1e-12)
 
 
-def test_a_link_is_not_a_coordinate(observations):
-    """A linked parameter is computed, not sampled: it is no sampler coordinate."""
-    model = joint_model(observations[:1])
-    model.parameters.link("src.blackbodyrad_1.norm", half, "src.powerlaw_1.norm")
-
-    assert "src.blackbodyrad_1.norm" not in model.parameter_names
-    assert model.dict_to_array(VALUES).shape == (len(VALUES) - 1,)
-
-    free = {k: v for k, v in VALUES.items() if k != "src.blackbodyrad_1.norm"}
-    trace = numpyro.handlers.trace(
-        numpyro.handlers.substitute(model.numpyro_model, data=free)
-    ).get_trace()
-    assert trace["src.blackbodyrad_1.norm"]["type"] == "deterministic"
-    np.testing.assert_allclose(trace["src.blackbodyrad_1.norm"]["value"], 0.5 * 3e-4)
-
-
-def test_vector_parameters_round_trip(observations, pn_background):
-    """A latent background is one vector coordinate, packed flat and unpacked in shape."""
-    pn = observations[0]
-    model = joint_model([pn])
-    model.add_background(pn, pn_background, None)
-    n_groups = len(pn.groups)
-    values = VALUES | {"PN_background.counts": np.arange(1.0, n_groups + 1)}
-
-    theta = model.dict_to_array(values)
-    assert theta.shape == (len(VALUES) + n_groups,)
-    np.testing.assert_array_equal(
-        model.array_to_dict(theta)["PN_background.counts"], values["PN_background.counts"]
-    )
-    assert set(model.log_likelihood(values, per_obs=True)) == {"PN", "PN_bkg"}
-    assert np.isfinite(model.log_posterior_prob(values))
-
-
-def test_a_fixed_background_creates_no_site(observations, pn_background):
-    pn = observations[0]
-    model = joint_model([pn])
-    model.add_background(pn, pn_background, "fixed")
-
-    trace = numpyro.handlers.trace(
-        numpyro.handlers.substitute(model.numpyro_model, data=VALUES)
-    ).get_trace()
-    assert not any("background" in site for site in trace)
-    assert model.parameter_names == sorted(VALUES)
-
-
 def test_an_unset_parameter_is_named(observations):
     model = Model()
     model.add(observations[0], (source_model() + Powerlaw()).named("src"))
@@ -166,13 +100,10 @@ def test_a_vector_prior_is_one_vector_coordinate(observations):
     """A factor per channel, from a vector prior, is sampled and packed with its shape."""
     import numpyro.distributions as dist
 
-    from jaxspec.model import Scale
-
     pn = observations[0]
     n = len(pn.channels)
-    model = Model()
-    k = Scale(factor=dist.Uniform(np.full(n, 0.5), 1.5), name="k")
-    model.add_path(source_model(), pn.response, k, pn.exposure, pn)
+    k = DiagonalNode("k", to_param(dist.Uniform(np.full(n, 0.5), 1.5), 1.0), space=pn.channels)
+    model = Model().add(pn, source_model(), k)
 
     assert np.shape(model.parameters["k.factor"].value) == (n,)
     theta = model.dict_to_array(VALUES | {"k.factor": np.ones(n)})
@@ -181,26 +112,14 @@ def test_a_vector_prior_is_one_vector_coordinate(observations):
     assert np.isfinite(model.log_posterior_prob(model.array_to_dict(theta)))
 
 
-def test_a_vector_prior_set_in_the_table_gives_a_vector_row(observations):
+def test_a_vector_prior_set_on_the_model_gives_a_vector_value(observations):
     import numpyro.distributions as dist
-
-    from jaxspec.model import Scale
 
     pn = observations[0]
     n = len(pn.channels)
-    model = Model()
-    model.add_path(source_model(), pn.response, Scale(factor=1.0, name="k"), pn.exposure, pn)
-    model.parameters.set_priors({"k.factor": dist.Uniform(np.full(n, 0.5), 1.5)})
+    model = Model().add(pn, source_model(), DiagonalNode("k", Param(1.0), space=pn.channels))
+    model.set_parameters({"k.factor": dist.Uniform(np.full(n, 0.5), 1.5)})
 
     assert np.shape(model.parameters["k.factor"].value) == (n,)
     theta = model.dict_to_array(VALUES | {"k.factor": np.ones(n)})
     assert np.isfinite(model.log_posterior_prob(model.array_to_dict(theta)))
-
-
-def test_a_link_need_not_be_traceable_to_evaluate(observations):
-    """forward computes links on the host: a numpy link works outside a compiled fit."""
-    model = joint_model(observations[:1])
-    model.parameters.link("src.blackbodyrad_1.kT", lambda a: np.sqrt(a), "src.powerlaw_1.alpha")
-
-    free = {k: v for k, v in VALUES.items() if k != "src.blackbodyrad_1.kT"}
-    assert np.all(np.isfinite(model.forward(free)["PN"]))

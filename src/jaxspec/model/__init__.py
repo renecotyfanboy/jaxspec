@@ -1,32 +1,27 @@
-"""Everything that has parameters: spectral components, instrument and background nodes.
+"""Spectral components, operators and spectral models.
 
 Table models (``ATable``, ``MTable``, ``ETable``) need a file and live in
 [`jaxspec.model.tabulated`][jaxspec.model.tabulated].
 """
 
-from .abc import AdditiveComponent, ModelComponent, MultiplicativeComponent, SpectralModel
+from ..graph.param import Param
+from .abc import AdditiveComponent, ConvolutionComponent, ModelComponent, MultiplicativeComponent
 from .additive import *
 from .additive import __all__ as _additive
-from .background import Counts
-from .instrument import ConstantGain, ConstantShift, InstrumentEffect, Pileup, Scale
+from .convolution import *
+from .convolution import __all__ as _convolution
 from .multiplicative import *
 from .multiplicative import __all__ as _multiplicative
-from .node import Link, Node, Param
+from .spectral import SpectralModel
 
 __all__ = [
     *_additive,
     *_multiplicative,
+    *_convolution,
     "AdditiveComponent",
-    "ConstantGain",
-    "ConstantShift",
-    "Counts",
-    "InstrumentEffect",
-    "Link",
+    "ConvolutionComponent",
     "ModelComponent",
     "MultiplicativeComponent",
-    "Node",
     "Param",
-    "Pileup",
-    "Scale",
     "SpectralModel",
 ]

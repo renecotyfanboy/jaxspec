@@ -1,19 +1,34 @@
+"""What notebooks show: treescope renderings with their figures, and drawings of graphs."""
+
 import json
 
+import equinox as eqx
 import numpy as np
 import numpyro.distributions as dist
 import scipy.sparse
 import treescope
 
-from jaxspec.forward import Channels, Instrument, Model, Observation
-from jaxspec.forward.grid import EnergyGrid
-from jaxspec.forward.response import RMF
-from jaxspec.model import ConstantGain, Counts, _display
+from jaxspec.forward import RMF, Channels, EnergyGrid, Model, Observation
+from jaxspec.graph import DiagonalNode, Param, Parametrised, _display
 from jaxspec.model.additive import Blackbodyrad, Powerlaw
 from jaxspec.model.multiplicative import Tbabs
-from jaxspec.model.node import Param
 
 FIGURE = "<Arrayviz rendering>"  # what an arrayviz figure shows in text mode
+
+
+class Spectrum(Parametrised):
+    """Counts per group, drawn under them as observations draw theirs."""
+
+    values: np.ndarray
+    groups: Channels = eqx.field(static=True)
+
+    def _treescope_figures(self):
+        groups = self.groups
+        return {
+            "values": lambda: _display.spectrum(
+                self.values, groups.e_min, groups.e_max, "counts", "counts"
+            )
+        }
 
 
 def test_spectral_model_renders_its_components_and_parameters():
@@ -26,21 +41,17 @@ def test_spectral_model_renders_its_components_and_parameters():
     assert "_energy" not in text  # lookup tables stay hidden
 
 
-def test_array_parameters_are_summarised(observations):
+def test_every_node_of_a_model_renders(observations):
     obs = observations[0]
-    bkg = Observation.from_file(obs.background_file, response=obs.response, name="PN_bkg")
-    model = Model()
-    model.add(obs, Powerlaw().named("src"))
-    model.add_background(obs, bkg, None)
-
-    text = repr(model.parameters)
-    assert "'src.powerlaw_1.alpha': Param(1.7)," in text
-    assert "'PN_background.counts': Param(" in text
-    assert "Exponential(" in text and f"<np.ndarray float64({len(obs.groups)},)" in text
+    tilt = DiagonalNode(
+        "tilt", Param(np.ones(len(obs.channels)), dist.Normal(1.0, 0.1)), obs.channels
+    )
+    model = Model().add(obs, Powerlaw().named("src"), tilt)
 
     for node in model.graph:
         treescope.render_to_text(node)
         treescope.render_to_html(node)
+    assert "Normal(" in treescope.render_to_text(model.parameters["tilt.factor"])
 
 
 def test_distribution_arguments_are_rendered():
@@ -56,17 +67,14 @@ def test_counts_and_response_come_with_figures(observations):
     rmf, arf = obs.response.rmf, obs.response.arf
 
     text = treescope.render_to_text(rmf)
-    assert "redistribution=<csr_array float32(4096, 2067) nnz:" in text
+    assert "sparse=<csr_array float32(4096, 2067) nnz:" in text
     assert "# log10 of the matrix" in text and text.count(FIGURE) == 1
     text = treescope.render_to_text(arf)
-    assert "area=<np.ndarray float64(2067,)" in text and text.count(FIGURE) == 1
+    assert "factor=<np.ndarray float64(2067,)" in text and text.count(FIGURE) == 1
     assert treescope.render_to_text(obs).count(FIGURE) == 1
-    assert treescope.render_to_text(Counts(obs.grouped_counts * 1.0, obs.groups)).count(FIGURE)
 
-    # Nothing to draw: zero counts, or a single value.
+    # Nothing to draw: zero counts.
     assert FIGURE not in treescope.render_to_text(Observation.mock(obs.response, 1e3))
-    assert FIGURE not in treescope.render_to_text(Counts(1.0, obs.groups))
-
     for value in (obs, obs.response):
         treescope.render_to_html(value)
 
@@ -78,14 +86,14 @@ def test_a_failing_figure_does_not_hide_the_node(observations, monkeypatch):
     monkeypatch.setattr(_display, "matrix", fail)
     text = treescope.render_to_text(observations[0].response.rmf)
 
-    assert "redistribution=<csr_array" in text
+    assert "sparse=<csr_array" in text
     assert "<figure: RuntimeError('no figure')>" in text
 
 
 def test_long_spectra_are_gathered_in_blocks():
     edges = np.geomspace(0.1, 10.0, 1001)
     groups = Channels(np.arange(1000), edges[:-1], edges[1:])
-    text = treescope.render_to_text(Counts(np.ones(1000), groups))
+    text = treescope.render_to_text(Spectrum(np.ones(1000), groups))
 
     assert "# counts [counts], log scale, summed over" in text and FIGURE in text
     blocks = _display._log_blocks(edges[1:], 100)
@@ -98,7 +106,7 @@ def test_channels_in_decreasing_energy_are_drawn():
     edges = np.geomspace(0.35, 2.5, 301)
     low, high = edges[:-1], edges[1:]
     down = Channels(np.arange(300), low[::-1].copy(), high[::-1].copy())
-    text = treescope.render_to_text(Counts(np.arange(300.0), down))
+    text = treescope.render_to_text(Spectrum(np.arange(300.0), down))
     assert FIGURE in text and "<figure:" not in text
 
     bounds = _display._block_bounds(_display._log_blocks(high, 100), low, high)
@@ -107,7 +115,7 @@ def test_channels_in_decreasing_energy_are_drawn():
 
     grid = EnergyGrid.from_edges(edges[:41])
     channels = Channels(np.arange(40), grid.e_low[::-1].copy(), grid.e_high[::-1].copy())
-    rmf = RMF(grid=grid, channels=channels, redistribution=scipy.sparse.csr_array(np.eye(40)[::-1]))
+    rmf = RMF(grid, channels, scipy.sparse.csr_array(np.eye(40)[::-1]))
     text = treescope.render_to_text(rmf)
     assert FIGURE in text and "<figure:" not in text
 
@@ -126,63 +134,24 @@ def test_the_step_outline_joins_the_bins():
 
 def test_values_that_are_not_positive_lie_on_a_row_of_their_own():
     groups = Channels(np.arange(3), np.array([1.0, 2.0, 3.0]), np.array([2.0, 3.0, 4.0]))
-    html = treescope.render_to_html(Counts(np.array([5.0, 0.0, 3.0]), groups), compressed=False)
+    html = treescope.render_to_html(Spectrum(np.array([5.0, 0.0, 3.0]), groups), compressed=False)
 
     assert json.dumps("≤ 0 counts") in html  # the label of the bottom row, as embedded
 
 
-def test_mermaid_draws_models_and_instruments_with_their_parts(observations, tmp_path):
+def test_mermaid_draws_a_link_per_contribution(observations):
     pn, mos1 = observations[:2]
-    src = Powerlaw().named("src")
-    model = Model()
-    model.add(pn, src)
-    model.add(mos1, src, Instrument(mos1.response, ConstantGain(), name="MOS1_cal"))
-    expected = """flowchart LR
-    subgraph n0 ["src"]
-        n0_0("Powerlaw (1)")
-    end
-    n1[["PN_response"]]
-    n2[/"PN_exposure"/]
-    n3[("PN")]
-    subgraph n4 ["MOS1_cal"]
-        n4_0("ConstantGain (1)")
-    end
-    n5[/"MOS1_exposure"/]
-    n6[("MOS1")]
-    n0_0 --> n1
-    n0_0 --> n4
-    n1 --> n2
-    n2 --> n3
-    n4 --> n5
-    n5 --> n6"""
+    src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
+    model = Model().add(pn, src).add(mos1, src)
+    mermaid = model.to_mermaid(parameters=False)
+    parameters = set(model.parameters)
 
-    assert model.to_mermaid() == expected
-    assert model.to_mermaid(tmp_path / "model.mmd") is None
-    assert (tmp_path / "model.mmd").read_text() == expected + "\n"
-
-
-def test_mermaid_draws_one_arrow_per_pair_of_nodes_and_escapes_names(observations):
-    obs = observations[0]
-    model = Model()
-    model.add(obs, (Tbabs() * Powerlaw()).named('say "hi"'))
-    model.add(obs, Blackbodyrad().named("bb"))  # the same response and exposure
-    mermaid = model.to_mermaid()
-
-    assert 'subgraph n0 ["say #quot;hi#quot;"]' in mermaid
-    assert "n0_1 --> n2" in mermaid and "n1_0 --> n2" in mermaid  # from the product, from bb
-    assert mermaid.count(" --> ") == 2 + 2 + 2  # inside the model, into the response, after
-
-
-def test_mermaid_draws_the_background_recipes(observations):
-    obs = observations[0]
-    bkg = Observation.from_file(obs.background_file, response=obs.response, name="PN_bkg")
-    model = Model()
-    model.add(obs, Powerlaw().named("src"))
-    model.add_background(obs, bkg, None)
-    mermaid = model.to_mermaid()
-
-    assert '(["PN_background"])' in mermaid and '[/"PN_background_ratio"/]' in mermaid
-    assert '[("PN")]' in mermaid and '[("PN_bkg")]' in mermaid
+    assert mermaid.startswith('%%{init: {"flowchart": {"curve": "linear"}}}%%\nflowchart LR')
+    assert all(f'"{n.name}' in mermaid for n in model.graph if n.name not in parameters)
+    links = [line for line in mermaid.splitlines() if "-->" in line]
+    paths = [e for e in model.graph.edges(keys=True) if e[0].name not in parameters]
+    assert len(links) == len(paths)  # one link per contribution on each edge
+    assert "subgraph frame1" in mermaid  # one frame per camera
 
 
 def test_a_model_draws_its_graph_in_notebooks(observations):
@@ -190,4 +159,4 @@ def test_a_model_draws_its_graph_in_notebooks(observations):
     model.add(observations[0], Powerlaw().named("src"))
     bundle = model._repr_mimebundle_()
 
-    assert bundle["text/markdown"] == f"```mermaid\n{model.to_mermaid()}\n```"
+    assert bundle["text/markdown"] == f"```mermaid\n{model.to_mermaid(parameters=False)}\n```"

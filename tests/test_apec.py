@@ -31,7 +31,7 @@ ALL_VARIANTS = [
 
 def _values(component, **param_values):
     """Every parameter value of the component: the given ones, else the initial ones."""
-    return {name: p.value for name, p in component.params().items()} | param_values
+    return {name: p.value for name, p in component.parameters().items()} | param_values
 
 
 def evaluate(component, e_low=E_LOW, e_high=E_HIGH, **param_values):
@@ -50,7 +50,7 @@ def test_registration():
 @pytest.mark.parametrize("broadening, abundances", ALL_VARIANTS)
 def test_parameter_sets(broadening, abundances):
     component = APEC(broadening=broadening, abundances=abundances)
-    params = set(component.params())
+    params = set(component.parameters())
 
     expected = {"kT", "redshift", "norm"}
     if broadening:
@@ -256,7 +256,7 @@ def test_tables_are_device_arrays_shared_by_identity():
     assert first.tables["cont_F"] is second.tables["cont_F"]
     for component in (first, second):
         leaves = jax.tree.leaves(component)
-        assert all(leaf is not p for leaf in leaves for p in component.params().values())
+        assert all(leaf is not p for leaf in leaves for p in component.parameters().values())
 
 
 def test_energy_band_restriction():

@@ -10,9 +10,9 @@ import numpy as np
 
 from astropy.table import Table
 
+from ..graph.param import Param, param
 from ..util.online_storage import table_manager
 from .abc import MultiplicativeComponent
-from .node import Param, param
 
 __all__ = [
     "Expfac",

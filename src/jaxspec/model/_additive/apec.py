@@ -20,9 +20,9 @@ import numpy as np
 
 from scipy.fft import next_fast_len
 
+from ...graph.param import Param, param, param_set, to_param
 from ...util.online_storage import table_manager
 from ..abc import AdditiveComponent
-from ..node import Param, param, param_set, to_param
 
 C_KMS = 299792.458
 MU_C2_KEV = 931494.0  # atomic mass unit * c^2 [keV]

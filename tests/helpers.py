@@ -10,14 +10,6 @@ import yaml
 
 # --- Reusable parametrize markers --------------------------------------------
 
-sparsify_marker = pytest.mark.parametrize(
-    "sparse",
-    [
-        pytest.param(True, id="sparse matrix"),
-        pytest.param(False, id="dense matrix"),
-    ],
-)
-
 mcmc_marker = pytest.mark.parametrize(
     "sampler",
     [

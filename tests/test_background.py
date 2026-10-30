@@ -1,4 +1,5 @@
-"""The three background recipes: fitted with the source, and what they add to it."""
+"""Backgrounds as contributions: a background model in its own region, and the same model
+in the source region, scaled by the ratio of their BACKSCAL."""
 
 import numpy as np
 import numpyro.distributions as dist
@@ -17,19 +18,16 @@ def nxb_model():
     ).named("nxb")
 
 
-def with_background(obs, mode):
-    model = joint_model([obs])
-    bkg = background_of(obs)
-    if mode == "own":
-        model.add(bkg, nxb_model())
-    model.add_background(obs, bkg, mode)
-    return model, bkg
+def with_background(obs):
+    model, bkg, nxb = joint_model([obs]), background_of(obs), nxb_model()
+    model.add(bkg, nxb)
+    model.add(obs, nxb, obs.background_scale(bkg))
+    return model, bkg, nxb
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("mode", ["fixed", None, "own"], ids=["fixed", "latent", "own"])
-def test_background_recipes(observations, mode):
-    model, _ = with_background(observations[0], mode)
+def test_a_background_model_is_fitted_with_the_source(observations):
+    model, _, _ = with_background(observations[0])
     result = MCMCFitter(model).fit(
         num_chains=4, num_warmup=1000, num_samples=1000, mcmc_kwargs={"progress_bar": False}
     )
@@ -37,27 +35,26 @@ def test_background_recipes(observations, mode):
     assert len(figures) == len(result.observations)
 
 
-def test_own_background_enters_the_source_once(observations):
-    """The background model reaches the source through the background, scaled per
-    channel by the ratio of exposures and areas: once, never through its own path."""
+def test_a_background_model_enters_each_region_once(observations):
     obs = observations[0]
-    model, bkg = with_background(obs, "own")
+    model, bkg, nxb = with_background(obs)
     alone = joint_model([obs]).forward()[obs.name]
 
-    grid, arf, rmf = bkg.response.grid, bkg.response.arf, bkg.response.rmf
-    nxb = next(n for n in model.graph if model.name(n) == "nxb")
-    flux = np.asarray(nxb.photon_flux(grid.e_low, grid.e_high))
-    per_channel = rmf.matrix() @ (arf.area * flux) * bkg.exposure_time
-    expected = alone + obs.grouping @ (obs.background_ratio(bkg) * per_channel)
+    arf, rmf = obs.response
+    flux = np.asarray(nxb.photon_flux(arf.grid.e_low, arf.grid.e_high))
+    per_channel = rmf.redistribution @ (arf.area * flux)
+    in_source = obs.exposure_time * obs.areascal * obs.backscal / bkg.backscal * per_channel
+    in_background = bkg.exposure_time * bkg.areascal * per_channel
+    counts = model.forward()
 
-    np.testing.assert_allclose(model.forward()[obs.name], expected, rtol=1e-9)
+    np.testing.assert_allclose(counts[obs.name], alone + obs.grouping.sparse @ in_source, rtol=1e-9)
+    np.testing.assert_allclose(counts[bkg.name], bkg.grouping.sparse @ in_background, rtol=1e-9)
 
 
-def test_fixed_background_adds_the_measured_counts(observations):
+def test_the_scale_of_a_background_is_the_ratio_of_backscal(observations):
     obs = observations[0]
-    model, bkg = with_background(obs, "fixed")
-    alone = joint_model([obs]).forward()[obs.name]
+    bkg = background_of(obs)
+    scale = obs.background_scale(bkg)
 
-    grouped_ratio = (obs.grouping @ obs.background_ratio(bkg)) / obs.grouping.sum(axis=1)
-    expected = alone + grouped_ratio * (obs.grouping @ bkg.counts)
-    np.testing.assert_allclose(model.forward()[obs.name], expected, rtol=1e-9)
+    assert scale.scalar and scale.name == f"{bkg.name}_to_{obs.name}"
+    np.testing.assert_allclose(scale.factor, obs.backscal[0] / bkg.backscal[0], rtol=1e-15)

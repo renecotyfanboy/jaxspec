@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 import astropy.units as u
 import numpy as np
 
-from ..forward.grid import redistribute
+from ..graph.space import redistribute
 
 if TYPE_CHECKING:
     from ..forward.observation import Observation

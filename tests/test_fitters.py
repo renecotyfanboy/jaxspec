@@ -54,16 +54,6 @@ def test_inference_data_groups_and_names(quick_joint_result):
     )
 
 
-def test_links_are_in_the_posterior(observations):
-    model = joint_model(observations[:1])
-    model.parameters.link("src.blackbodyrad_1.kT", lambda a: 0.5 * a, "src.powerlaw_1.alpha")
-    posterior = _quick_fit(model).inference_data.posterior
-
-    np.testing.assert_allclose(
-        posterior["src.blackbodyrad_1.kT"], 0.5 * posterior["src.powerlaw_1.alpha"], rtol=1e-12
-    )
-
-
 def test_nodes_named_with_an_underscore_keep_their_parameters(observations):
     """A node name may start with "_": its parameters stay in every group, while the
     private sites of the NumPyro model (such as an auto guide's ``_auto_latent``) do not.
@@ -72,11 +62,10 @@ def test_nodes_named_with_an_underscore_keep_their_parameters(observations):
     import numpyro.distributions as dist
 
     from jaxspec.forward import Model
-    from jaxspec.model.instrument import Scale
+    from jaxspec.graph import DiagonalNode, Param
 
-    model = Model()
-    cross = Scale(factor=dist.Uniform(0.8, 1.2), name="_cross")
-    model.add(observations[0], source_model(), (cross, observations[0].response))
+    cross = DiagonalNode("_cross", Param(1.0, prior=dist.Uniform(0.8, 1.2)))
+    model = Model().add(observations[0], source_model(), cross)
 
     def numpyro_model(arrays, observed=True):
         numpyro.sample("_private", dist.Normal(0.0, 1.0))
@@ -92,25 +81,29 @@ def test_nodes_named_with_an_underscore_keep_their_parameters(observations):
     assert "_cross.factor" in result.to_chain("test").samples.columns
 
 
-def test_the_fitter_keeps_its_own_copy(observations):
+def test_the_fitter_keeps_its_own_paths(observations):
     model = joint_model(observations[:1])
     fitter = MCMCFitter(model)
-    model.parameters.fix("src.tbabs_1.nh", value=0.1)
+    model.add(observations[1], model.spectral_models["src"])
 
-    assert "src.tbabs_1.nh" in fitter.model.parameter_names
+    assert set(fitter.model.observations) == {"PN"}
 
 
 TINY = dict(num_chains=1, num_warmup=5, num_samples=5, mcmc_kwargs={"progress_bar": False})
 
 
-def test_each_result_keeps_its_own_model(observations):
-    """Editing the model of a result changes neither the fitter nor its next fits."""
-    fitter = MCMCFitter(joint_model(observations[:1]))
-    result = fitter.fit(**TINY)
-    result.model.parameters.fix("src.tbabs_1.nh", value=0.3)
+def test_a_result_keeps_its_parameters_as_fitted(observations):
+    """Setting a parameter after a fit changes neither the result nor its fluxes: it noted
+    what was free and the value of what was fixed."""
+    model = joint_model(observations[:1])
+    model.set_parameters({"src.blackbodyrad_1.norm": 10.0})
+    result = MCMCFitter(model).fit(**TINY)
+    flux = result.photon_flux(0.5, 2.0)
+    model.set_parameters({"src.blackbodyrad_1.norm": 1.0, "src.tbabs_1.nh": 0.3})
 
-    assert "src.tbabs_1.nh" in fitter.model.parameter_names
-    assert "src.tbabs_1.nh" in fitter.fit(**TINY).inference_data.posterior
+    np.testing.assert_array_equal(result.input_parameters["src.blackbodyrad_1.norm"], 10.0)
+    assert "src.tbabs_1.nh" in result._varying()
+    np.testing.assert_array_equal(result.photon_flux(0.5, 2.0), flux)
 
 
 def test_an_own_numpyro_model_fits_the_model_as_it_is(observations):
@@ -121,7 +114,7 @@ def test_an_own_numpyro_model_fits_the_model_as_it_is(observations):
         model.numpyro_model(arrays, observed)
 
     fitter = MCMCFitter(model, numpyro_model=numpyro_model)
-    model.parameters.fix("src.tbabs_1.nh", value=0.3)
+    model.set_parameters({"src.tbabs_1.nh": 0.3})
     result = fitter.fit(**TINY)
 
     assert "src.tbabs_1.nh" not in result.inference_data.posterior
@@ -225,28 +218,22 @@ def test_nested_sampling_keeps_dotted_names(observations):
 
 
 def test_an_own_numpyro_model(observations):
-    """The escape hatch: a NumPyro model calling the user's model on its arrays.
-
-    The gain it samples is free in the table, as a fixed row cannot be given another value.
-    """
+    """The escape hatch: a NumPyro model calling the user's model on its arrays, with a
+    prior of its own for the cross-calibration of MOS1."""
     import numpyro
     import numpyro.distributions as dist
 
-    from jaxspec.forward import Instrument
-    from jaxspec.model import ConstantGain
+    from jaxspec.graph import DiagonalNode, Param
 
     pn, mos1 = observations[:2]
     src = source_model()
     model = joint_model([pn], src)
-    gain = ConstantGain(factor=dist.Uniform(0.5, 1.5))
-    model.add(mos1, src, Instrument(mos1.response, gain, name="MOS1_cal"))
+    model.add(mos1, src, DiagonalNode("MOS1_cal", Param(1.0, prior=dist.Uniform(0.5, 1.5))))
 
     def numpyro_model(arrays, observed=True):
         scale = numpyro.sample("scale", dist.HalfNormal(0.1))
         values = {name: numpyro.sample(name, model.parameters[name].prior) for name in FREE}
-        values["MOS1_cal.constantgain_1.factor"] = numpyro.sample(
-            "MOS1_cal.constantgain_1.factor", dist.LogNormal(0.0, scale)
-        )
+        values["MOS1_cal.factor"] = numpyro.sample("MOS1_cal.factor", dist.LogNormal(0.0, scale))
         for name, counts in model.forward(values, arrays).items():
             with numpyro.plate(f"observed_plate.{name}", counts.shape[-1]):
                 numpyro.sample(
@@ -260,4 +247,4 @@ def test_an_own_numpyro_model(observations):
     )
 
     columns = set(result.to_chain("test").samples.columns)
-    assert columns == FREE | {"MOS1_cal.constantgain_1.factor", "scale", "weight"}
+    assert columns == FREE | {"MOS1_cal.factor", "scale", "weight"}

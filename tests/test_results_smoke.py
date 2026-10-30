@@ -31,10 +31,10 @@ def test_parameter_names(quick_joint_result):
 
 
 def test_input_parameters_keys_and_shapes(quick_joint_result):
-    """One entry per parameter, fixed ones (exposures) included: no observation axis."""
+    """One entry per parameter: no observation axis."""
     params = quick_joint_result.input_parameters
 
-    assert set(params) == SOURCE_PARAMS | {f"{name}_exposure.factor" for name in OBSERVATIONS}
+    assert set(params) == SOURCE_PARAMS
     for name, value in params.items():
         assert np.shape(value) == CHAIN_DRAW, name
 
@@ -191,12 +191,11 @@ def record_contributions(monkeypatch) -> list:
 
 
 def test_plot_ppc_draws_the_contributions_once(quick_bkg_result, monkeypatch):
-    """Once per figure with overlays, so that its components and background share a pass.
-    The background spectrum has neither: its latent counts are its whole model."""
+    """Once per figure with overlays, so that its components and background share a pass."""
     calls = record_contributions(monkeypatch)
     quick_bkg_result.plot_ppc(components=True, background=True)
 
-    assert sorted(calls) == ["MOS1", "MOS2", "PN"]
+    assert sorted(calls) == ["MOS1", "MOS2", "PN", "PN_bkg"]
 
 
 def test_plot_ppc_draws_only_the_figures_with_an_overlay(quick_bkg_result, monkeypatch):
@@ -208,18 +207,15 @@ def test_plot_ppc_draws_only_the_figures_with_an_overlay(quick_bkg_result, monke
 
 
 def test_expected_counts_of_each_path(quick_bkg_result):
-    """One entry per path into the observation, with a leading axis of draws."""
-    from jaxspec.forward.evaluate import paths_into
+    """One entry per contribution into the observation, with a leading axis of draws."""
     from jaxspec.plot import _predictive
 
     result = quick_bkg_result
-    labels = {label for label, _ in paths_into(result.model.graph, result.observations["PN"])}
     expected = _predictive._expected_counts(result, "PN")
     n_groups = len(result.observations["PN"].groups)
 
-    assert set(expected) == labels
-    assert expected["PN/PN_background"].shape == (CHAIN_DRAW[1], n_groups)
-    assert {v.shape for v in expected["PN/src"].values()} == {(CHAIN_DRAW[1], n_groups)}
+    assert set(expected) == {"PN/src/powerlaw_1", "PN/src/blackbodyrad_1", "PN/bkg/powerlaw_1"}
+    assert {value.shape for value in expected.values()} == {(CHAIN_DRAW[1], n_groups)}
 
 
 def test_plot_ppc_without_overlay_draws_no_contribution(quick_result, monkeypatch):
@@ -236,24 +232,21 @@ def test_plot_ppc_without_overlay_draws_no_contribution(quick_result, monkeypatc
 # --- Backgrounds and instrument nodes -----------------------------------------
 
 
-def test_shared_gain_is_one_chain_column(quick_bkg_result):
-    """A gain in two instruments is one parameter, named after the first instrument."""
+def test_a_shared_calibration_is_one_chain_column(quick_bkg_result):
+    """A node on the paths of two observations has one parameter."""
     columns = set(quick_bkg_result.to_chain("smoke").samples.columns)
-    name = "MOS1_cal.constantgain_1.factor"
 
-    assert name in columns and "MOS2_cal.constantgain_1.factor" not in columns
-    assert quick_bkg_result.input_parameters[name].shape == CHAIN_DRAW
-
-
-def test_latent_background_is_sampled_but_not_charted(quick_bkg_result):
-    posterior = quick_bkg_result.inference_data.posterior
-    n_groups = len(quick_bkg_result.observations["PN"].groups)
-
-    assert posterior["PN_background.counts"].shape == (*CHAIN_DRAW, n_groups)
-    assert "PN_background.counts" not in quick_bkg_result.to_chain("smoke").samples.columns
+    assert "MOS_cal.factor" in columns
+    assert quick_bkg_result.input_parameters["MOS_cal.factor"].shape == CHAIN_DRAW
 
 
-def test_latent_background_is_a_likelihood_factor(quick_bkg_result):
+def test_a_background_model_is_fitted_with_the_source(quick_bkg_result):
+    columns = set(quick_bkg_result.to_chain("smoke").samples.columns)
+
+    assert {"bkg.powerlaw_1.alpha", "bkg.powerlaw_1.norm"} <= columns
+
+
+def test_the_background_observation_is_a_likelihood_factor(quick_bkg_result):
     """The background counts are fitted: one factor more than the source observations."""
     variables = set(quick_bkg_result.c_stat.data_vars)
 
@@ -261,7 +254,7 @@ def test_latent_background_is_a_likelihood_factor(quick_bkg_result):
 
 
 def test_plot_ppc_with_background(quick_bkg_result):
-    """One figure per factor, the latent background's included."""
+    """One figure per factor, the background observation's included."""
     assert len(quick_bkg_result.plot_ppc(background=True)) == len(OBSERVATIONS) + 1
 
 
@@ -314,15 +307,11 @@ def test_published_quantity_is_not_a_free_parameter(quick_disk_result):
     assert not any(name.startswith("derived.") for name in parameter_names)
 
 
-# --- Links ------------------------------------------------------------------------
+# --- Shared parameters ------------------------------------------------------------
 
 
-def half(x):
-    return 0.5 * x
-
-
-def test_a_link_across_models_reaches_the_fluxes(observations):
-    """The flux of a model follows the parameters it takes from another one."""
+def test_a_parameter_shared_across_models_reaches_the_fluxes(observations):
+    """The flux of a model follows a parameter it shares with another one."""
     import numpyro.distributions as dist
 
     from conftest import _quick_fit, source_model
@@ -331,27 +320,23 @@ def test_a_link_across_models_reaches_the_fluxes(observations):
     from jaxspec.model.additive import Powerlaw
 
     pn, mos1, _ = observations
-    sky = Powerlaw(norm=dist.LogUniform(1e-5, 1e-2)).named("sky")
+    src = source_model()
+    sky = Powerlaw(alpha=src.powerlaw_1.alpha, norm=dist.LogUniform(1e-5, 1e-2)).named("sky")
     model = Model()
-    model.add(pn, source_model())
+    model.add(pn, src)
     model.add(mos1, sky)
-    model.parameters.link("sky.powerlaw_1.alpha", half, "src.powerlaw_1.alpha")
     result = _quick_fit(model)
 
     params = result.input_parameters
-    np.testing.assert_allclose(
-        params["sky.powerlaw_1.alpha"], 0.5 * params["src.powerlaw_1.alpha"], rtol=1e-12
-    )
-    assert "sky.powerlaw_1.alpha" not in result.to_chain("smoke").samples.columns
-    assert len(result.plot_ppc(components=True)) == 2  # links are computed, not given
+    assert "sky.powerlaw_1.alpha" not in params  # one parameter, named after its first use
+    assert len(result.plot_ppc(components=True)) == 2
 
     flux = result.photon_flux(1.0, 5.0, model="sky")
-    edges = np.linspace(1.0, 5.0, 1_000)
+    edges = np.linspace(1.0, 5.0, 4 * 1_000 + 1)  # 1000 bins of 4 sub-bins
     for draw in (0, 7):
-        expected = sky.photon_flux(
-            edges[:-1],
-            edges[1:],
-            params={k.removeprefix("sky."): params[k][0, draw] for k in params if "sky." in k},
-            n_points=5,
-        ).sum()
+        values = {
+            "powerlaw_1.alpha": params["src.powerlaw_1.alpha"][0, draw],
+            "powerlaw_1.norm": params["sky.powerlaw_1.norm"][0, draw],
+        }
+        expected = sky.photon_flux(edges[:-1], edges[1:], params=values).sum()
         np.testing.assert_allclose(flux[0, draw], expected, rtol=1e-10)
