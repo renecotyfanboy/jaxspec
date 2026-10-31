@@ -8,7 +8,7 @@ import difflib
 import fnmatch
 import math
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import jax
@@ -20,13 +20,12 @@ import numpyro.distributions as dist
 
 from ..graph.draw import draw, to_mermaid
 from ..graph.fuse import fuse
-from ..graph.node import Values
+from ..graph.node import Node, Values
 from ..graph.param import Param
 from ..graph.walk import arrays, connect, evaluate, labels, parameter_nodes, plan, resolve
 from ..model.abc import ModelComponent
 from ..model.spectral import SpectralModel
 from .observation import Observation
-from .response import Response, as_response
 
 
 class Model:
@@ -70,6 +69,12 @@ class Model:
         if len(nodes) < 2:
             raise ValueError("A path goes from a source to an output.")
         first, *rest = nodes
+        for node in rest:
+            if not isinstance(node, Node):
+                raise TypeError(
+                    f"{type(node).__name__} is not a node of the graph: a component goes in a "
+                    "spectral model, an instrument effect in the instrument of an observation."
+                )
         if isinstance(first, ModelComponent):  # one model of it, however often it is added
             first = self._alone.setdefault(first, SpectralModel.from_component(first))
         if isinstance(first, SpectralModel):
@@ -101,17 +106,22 @@ class Model:
         observation: Observation,
         source,
         *nodes,
-        response: Response | tuple | None = None,
+        instrument: Sequence[Node] | None = None,
         label: str | None = None,
     ) -> Model:
         """Add the paths of ``source`` (a spectral model or a component) into
-        ``observation``: through its response, or ``response``, then ``nodes``, then its
-        exposure and its grouping."""
-        response = observation.response if response is None else as_response(response)
-        if response is None:
-            raise ValueError(f"{observation.name} has no response: give one, response=...")
+        ``observation``: through its instrument, then ``nodes``, then its exposure and its
+        grouping.
+
+        The instrument is a tuple of nodes, the response of the observation by default:
+        its effects then its response, e.g. ``(shift, tilt, *obs.response)``
+        (see `jaxspec.forward.instrument`).
+        """
+        instrument = observation.response if instrument is None else instrument
+        if instrument is None:
+            raise ValueError(f"{observation.name} has no response: give its instrument=...")
         tail = (observation.exposure, observation.grouping, observation)
-        return self.add_path(source, *response, *nodes, *tail, label=label)
+        return self.add_path(source, *instrument, *nodes, *tail, label=label)
 
     def add_background(self, observation: Observation, background: Observation, source=None):
         """Add the background of ``observation``, measured in ``background``, as given:

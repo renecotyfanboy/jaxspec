@@ -107,14 +107,14 @@ result.inference_data.posterior["src_MOS1.powerlaw_1.norm"]
 ```
 
 A parameter of another node of the model is named after the node and its argument. A
-free cross-calibration constant, a factor on the counts of one camera, is a node with a
-free parameter, `MOS1_cal.factor` here:
+free cross-normalisation, a factor on the effective area of one camera, is a node of its
+instrument with a free parameter, `MOS1_area.factor` here:
 
 ```python
-from jaxspec.graph import DiagonalNode, Param
+from jaxspec.forward import AreaFactor
 
-calibration = DiagonalNode("MOS1_cal", Param(1.0, prior=dist.Uniform(0.8, 1.2)))
-model.add(observations["MOS1"], src, calibration)
+mos1 = observations["MOS1"]
+model.add(mos1, src, instrument=(AreaFactor("MOS1_area", dist.Uniform(0.8, 1.2)), *mos1.response))
 ```
 
 ## Your own NumPyro model
@@ -122,23 +122,23 @@ model.add(observations["MOS1"], src, calibration)
 Anything else, such as hierarchical or correlated priors, can be written as a NumPyro
 model. It samples the parameters, computes the expected counts with
 [`model.forward`][jaxspec.forward.model.Model.forward], and declares the observed
-counts. For instance, gains drawn around a common mean:
+counts. For instance, cross-normalisations drawn around a common mean:
 
 ```python
 import numpyro
 from jaxspec.fit import MCMCFitter
-from jaxspec.graph import DiagonalNode, Param
+from jaxspec.forward import AreaFactor
 
 model = Model()
 model.add(observations["PN"], src)
 for name in ("MOS1", "MOS2"):
-    gain = DiagonalNode(f"{name}_cal", Param(1.0, prior=dist.Uniform(0.5, 1.5)))  # (1)!
-    model.add(observations[name], src, gain)
+    area = AreaFactor(f"{name}_area", dist.Uniform(0.5, 1.5))  # (1)!
+    model.add(observations[name], src, instrument=(area, *observations[name].response))
 
 
 def hierarchical(arrays, observed=True):
-    mu = numpyro.sample("gain_mu", dist.Normal(1.0, 0.1))
-    sigma = numpyro.sample("gain_sigma", dist.HalfNormal(0.1))
+    mu = numpyro.sample("area_mu", dist.Normal(1.0, 0.1))
+    sigma = numpyro.sample("area_sigma", dist.HalfNormal(0.1))
     values = {
         name: numpyro.sample(name, prior)
         for name, prior in {
@@ -146,8 +146,8 @@ def hierarchical(arrays, observed=True):
             "src.powerlaw_1.norm": dist.LogUniform(1e-5, 1e-2),
             "src.blackbodyrad_1.kT": dist.Uniform(0, 5),
             "src.blackbodyrad_1.norm": dist.LogUniform(1e-2, 1e2),
-            "MOS1_cal.factor": dist.Normal(mu, sigma),
-            "MOS2_cal.factor": dist.Normal(mu, sigma),
+            "MOS1_area.factor": dist.Normal(mu, sigma),
+            "MOS2_area.factor": dist.Normal(mu, sigma),
         }.items()
     }
     for name, counts in model.forward(values, arrays).items():
@@ -162,7 +162,7 @@ def hierarchical(arrays, observed=True):
 result = MCMCFitter(model, numpyro_model=hierarchical).fit()
 ```
 
-1. The function samples the gains, so they are free in the model. Their prior here is
+1. The function samples the factors, so they are free in the model. Their prior here is
    not used.
 
 The function receives the arrays of the model (responses, observed counts), which it

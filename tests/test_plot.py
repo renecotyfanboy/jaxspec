@@ -438,7 +438,7 @@ def test_ppc_photon_flux_without_response_falls_back(observations):
     pn = observations[0]
     bare = Observation(pn.counts, pn.channels, exposure=pn.exposure_time, name="bare")
     source = Powerlaw(alpha=dist.Uniform(1, 3), norm=dist.LogUniform(1e-5, 1e-3)).named("src")
-    model = Model().add(bare, source, response=pn.response)  # no response of its own
+    model = Model().add(bare, source, instrument=pn.response)  # no response of its own
     draws = model.prior_samples(num_samples=4)
     predictive = fakeit(model, draws)["bare"]
     inference_data = az.from_dict(

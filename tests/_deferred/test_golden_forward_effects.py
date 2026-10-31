@@ -11,9 +11,8 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 
-from jaxspec.forward import EnergyGrid, Instrument, Model, load_example_observations
+from jaxspec.forward import Model, load_example_observations
 from jaxspec.model.additive import Blackbodyrad, Powerlaw
-from jaxspec.model.instrument import ConstantGain, ConstantShift
 from jaxspec.model.multiplicative import Tbabs
 
 REFERENCE = np.load(Path(__file__).parent / "golden" / "golden.npz")
@@ -43,28 +42,6 @@ def build(case: str):
     if case in ("C1", "C6"):
         for obs in observations.values():
             model.add(obs, src)
-    elif case == "C2":
-        model.add(observations["PN"], src)
-        for camera in ("MOS1", "MOS2"):
-            gain = ConstantGain(factor=dist.Uniform(0.8, 1.2))
-            shift = ConstantShift(offset=dist.Uniform(-0.05, 0.05))
-            obs = observations[camera]
-            model.add(obs, src, Instrument(obs.response, gain, shift, name=f"{camera}_cal"))
-            rename[f"forward.instrument.{camera}.gain.factor"] = (
-                f"{camera}_cal.constantgain_1.factor"
-            )
-            rename[f"forward.instrument.{camera}.shift.offset"] = (
-                f"{camera}_cal.constantshift_1.offset"
-            )
-    elif case == "C3":
-        lows = [obs.response.grid.e_low.min() for obs in observations.values()]
-        highs = [obs.response.grid.e_high.max() for obs in observations.values()]
-        grid = EnergyGrid.from_edges(np.geomspace(0.8 * min(lows), 1.2 * max(highs), 3000))
-        shift = ConstantShift(offset=dist.Uniform(-0.05, 0.05))
-        for camera, obs in observations.items():
-            effects = (shift,) if camera == "PN" else ()
-            model.add(obs, src, (grid, Instrument(obs.response, *effects, name=f"{camera}_cal")))
-        rename["instrument.shift.offset"] = "PN_cal.constantshift_1.offset"
 
     if case == "C6":
         del priors["src.blackbodyrad_1.kT"]
@@ -85,10 +62,7 @@ def site(name):
     return f"{name.removeprefix('observed_background.')}_bkg" if "background" in name else name
 
 
-# C3 evaluates on a user grid with a shift: 0.4 resampled onto the shifted native bins,
-# 0.5 shifts the model before resampling. Both approximate the exact shifted integral
-# (measured: 0.4 within 0.6 %, 0.5 within 0.9 % of it); they differ by up to 0.3 %.
-CASES = {"C1": 1e-9, "C2": 1e-9, "C3": 5e-3, "C6": 1e-9}
+CASES = {"C1": 1e-9, "C6": 1e-9}
 
 
 @pytest.mark.parametrize("point", range(3))

@@ -32,6 +32,16 @@
       show_root_toc_entry: true
       heading_level: 3
 
+::: jaxspec.forward.instrument
+    options:
+      members:
+        - AreaFactor
+        - AreaTilt
+        - EnergyShift
+      show_root_heading: false
+      show_root_toc_entry: false
+      heading_level: 3
+
 ::: jaxspec.forward.response
     options:
       members:

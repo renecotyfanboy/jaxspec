@@ -54,7 +54,9 @@ There is no compatibility layer: this page lists what to change.
 | `load_example_obsconf` | [`load_example_observations`][jaxspec.forward.observation.load_example_observations] |
 | `BayesianModel`, `ForwardModel` | [`Model`][jaxspec.forward.model.Model] |
 | `fakeit_for_multiple_parameters` | [`fakeit`][jaxspec.forward.model.fakeit], which returns one array per observation |
-| `InstrumentModel(gain=ConstantGain())` | a node with a free factor, `DiagonalNode("MOS1_cal", Param(1.0, prior=...))`, given to `model.add` |
+| `InstrumentModel(gain=ConstantGain())` | [`AreaFactor`][jaxspec.forward.instrument.AreaFactor], a node of the instrument: `model.add(obs, src, instrument=(AreaFactor("MOS1_area", prior), *obs.response))` |
+| `InstrumentModel(shift=ConstantShift())` | [`EnergyShift`][jaxspec.forward.instrument.EnergyShift], a node of the instrument, before the response |
+| an energy-dependent normalisation (the 0.5 `Tilt` effect) | [`AreaTilt`][jaxspec.forward.instrument.AreaTilt], a factor (E / 1 keV)^slope, a node of the instrument |
 | `energy_grid=...` | a node with a grid of its own in the path, `Node(name="fine", space=EnergyGrid.from_edges(...))`, from `jaxspec.graph` |
 | `SpectralModelBackground` | [`model.add_background(obs, bkg, bkg_model)`][jaxspec.forward.model.Model.add_background]: two contributions of the background model, `model.add(bkg, bkg_model)` and `model.add(obs, bkg_model, obs.background_scale(bkg))` |
 | `SubtractedBackground` | `model.add_background(obs, bkg)`, with `bkg` grouped like `obs` (`Observation.from_file(..., grouping=obs.grouping)`) |
@@ -120,7 +122,7 @@ spectral model is called `model_1`, `model_2`, and so on, and an observation `ob
 |---|---|
 | `spectrum.powerlaw_1.alpha` | `src.powerlaw_1.alpha` (the name of the spectral model) |
 | `forward.spectrum.MOS1.powerlaw_1.norm` (from `[*]`) | the parameter of the model added to MOS1, e.g. `src_MOS1.powerlaw_1.norm` |
-| `forward.instrument.MOS1.gain.factor` | after the node, e.g. `MOS1_cal.factor` |
+| `forward.instrument.MOS1.gain.factor` | after the node, e.g. `MOS1_area.factor` |
 | `observed.PN`, `observed_background.PN` | `observed.PN`, `observed.<name of the background observation>` |
 | `derived.photon_flux_0.5_2.0` | `derived.src.photon_flux_0.5_2` |
 | `data_0`, `data_1`, ... | the name of the observation |
@@ -175,10 +177,15 @@ is one parameter.
     `Lorentz` and `Zgauss` are integrated exactly in each bin, `NSatmos` interpolates its
     table like XSPEC and gives zero outside it, and `Phabs` and `Wabs` extrapolate their
     cross-sections outside 0.1-20 keV.
+14. **Energy shifts.** An [`EnergyShift`][jaxspec.forward.instrument.EnergyShift] moves the
+    flux computed on the grid of the source: a feature narrower than one of its bins, such
+    as an absorption edge, moves by whole bins (0.4 integrated the model on the shifted
+    bins). To move it finely, give the source a finer grid, a node with a grid of its own
+    before the instrument.
 
 ## Not yet in 0.5
 
-- Shifts in energy, gains that depend on the energy, and pile-up.
+- Pile-up.
 - Parameters computed from others (links).
 - The comparisons of every model against XSPEC.
 - Default priors: every free parameter needs one.

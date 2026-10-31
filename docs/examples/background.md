@@ -360,8 +360,8 @@ plot_ppc(result_model, "PN", background="bkg_model")
     `add_background` only writes these two paths, which you can also write yourself:
     `model.add(bkg, bkg_model)` and `model.add(obs, bkg_model, obs.background_scale(bkg))`.
     A particle background, which does not go through the mirrors, skips the ARF: give each
-    path a response without it, `response=(bkg.response.rmf,)` and
-    `response=(obs.response.rmf,)`.
+    path an instrument without it, `instrument=(bkg.response.rmf,)` and
+    `instrument=(obs.response.rmf,)`.
 
 ## Comparison
 

@@ -58,7 +58,7 @@
 
     ---
 
-    Add extra gains and shifts to account for the miscalibrations
+    Add normalisation factors, tilts and energy shifts to account for miscalibrations
 
 -   [__Setting the parameters__](parameters.md)
 

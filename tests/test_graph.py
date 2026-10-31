@@ -152,7 +152,7 @@ def test_a_response_without_arf(observations):
 
 
 def test_spaces_that_do_not_match_are_named(observations):
-    model = Model().add(observations["MOS1"], source(), response=observations["PN"].response)
+    model = Model().add(observations["MOS1"], source(), instrument=observations["PN"].response)
 
     with pytest.raises(TypeError, match="PN_rmf gives .* channels, MOS1_exposure takes"):
         model.forward()

@@ -31,7 +31,8 @@ def extended(grid: EnergyGrid, margin: float) -> EnergyGrid:
     if not grid.contiguous:
         raise ValueError("Only a contiguous grid can be prolonged.")
     first, last = grid.e_high[0] - grid.e_low[0], grid.e_high[-1] - grid.e_low[-1]
-    n_low = int(np.ceil(min(margin, grid.e_low[0] - 1e-3) / first))
+    above = int(np.floor((grid.e_low[0] - 1e-3) / first))  # bins that fit above 1 eV
+    n_low = max(0, min(int(np.ceil(margin / first)), above))
     n_high = int(np.ceil(margin / last))
     edges = np.concatenate(
         [
