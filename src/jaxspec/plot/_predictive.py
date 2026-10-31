@@ -17,7 +17,7 @@ import astropy.units as u
 import jax
 import numpy as np
 
-from ..forward.observation import BackgroundScale, Observation
+from ..forward.observation import Observation
 from ..graph.walk import labels, path_of
 from ..model.spectral import _BATCH
 from ._bins import YType, _display_bins
@@ -49,57 +49,55 @@ if TYPE_CHECKING:
 # --- what reaches an observation ------------------------------------------------------
 
 
-def _parts(model: Model, name: str) -> tuple[dict, dict, list]:
+def _parts(model: Model, name: str) -> tuple[dict, dict]:
     """What the curves of ``name`` can be made of.
 
-    Returns ``(names, components, background)``: the names a curve can be asked by, each
-    with its parts; the additive components of the spectral models reaching ``name``
-    directly, by their default label; and the parts of its backgrounds. A part is the
-    label of a contribution, as in ``model.forward(components=True)``. A contribution is
-    a background when it goes through a `BackgroundScale`.
+    Returns ``(names, components)``: the names a curve can be asked by, each with its
+    parts, and one default curve per source of a contribution, by its legend label. A part
+    is the label of a contribution, as in ``model.forward(components=True)``. It is asked
+    by the name of its source, and for a component of a spectral model
+    (``<model>.<component>``) by the name of the model too.
     """
     names: dict[str, list] = {}
     components: dict[str, list] = {}
-    background = []
     observation = model.observations[name]
     paths = {label: path_of(model.graph, label) for label in labels(model.graph)}
-    paths = {label: path for label, path in paths.items() if path[-1] is observation}
-    direct = {
-        path[0].name.split(".")[0]
-        for path in paths.values()
-        if not any(isinstance(node, BackgroundScale) for node in path)
-    }
-    for label, path in paths.items():
-        source, component = path[0].name.split(".", 1)
-        for key in (source, path[0].name):
+    reaching = {label: path[0].name for label, path in paths.items() if path[-1] is observation}
+    models = {source.split(".")[0] for source in reaching.values()}
+    for label, source in reaching.items():
+        model_name, _, component = source.partition(".")
+        for key in dict.fromkeys((model_name, source)):
             names.setdefault(key, []).append(label)
-        if any(isinstance(node, BackgroundScale) for node in path):
-            background.append(label)
-        else:
-            shown = f"{component} ({source})" if len(direct) > 1 else component
-            components.setdefault(shown, []).append(label)
-    # An observation of a background alone has no background to show apart.
-    return names, components, background if direct else []
+        if component and len(models) > 1:
+            component = f"{component} ({model_name})"
+        components.setdefault(component or source, []).append(label)
+    return names, components
 
 
-def _curves(model: Model, name: str, components) -> dict[str, list]:
-    """The components of ``name`` to draw, ``{legend label: parts}``, parts summed."""
-    if not components:
-        return {}
-    names, defaults, _ = _parts(model, name)
-    if components is True:
-        return defaults
-    curves = {}
-    for key, label in _labels(components).items():
+def _curves(model: Model, name: str, components, background=None) -> tuple[dict, list]:
+    """The curves of ``name`` to draw, ``{legend label: parts}``, parts summed, and the
+    parts of its background."""
+    names, defaults = _parts(model, name)
+
+    def parts_of(key):
         if key not in names:
             raise _unknown(key, names, repr(name))
+        return names[key]
+
+    backdrop = list(dict.fromkeys(part for key in _labels(background) for part in parts_of(key)))
+    if components is True:
+        return {k: v for k, v in defaults.items() if not set(v) <= set(backdrop)}, backdrop
+    curves = {}
+    for key, label in _labels(components).items():
         parts = curves.setdefault(label, [])
-        parts += [part for part in names[key] if part not in parts]
-    return curves
+        parts += [part for part in parts_of(key) if part not in parts]
+    return curves, backdrop
 
 
 def _labels(components) -> dict[str, str]:
     """``components`` as ``{name: legend label}``: a name, names, or a mapping."""
+    if not components:
+        return {}
     if isinstance(components, str):
         components = [components]
     return (
@@ -156,7 +154,7 @@ def plot_ppc(
     *,
     ax: Axes | tuple[Axes, Axes] | None = None,
     components: bool | Sequence[str] | Mapping[str, str] = False,
-    background: bool = True,
+    background: str | Sequence[str] | None = None,
     residuals: Literal["sigma", "ratio"] = "sigma",
     y_type: YType = "countrate_density",
     x_unit: str | u.Unit = "keV",
@@ -185,12 +183,13 @@ def plot_ppc(
         ax: The axes to draw into: a pair ``(spectrum, residuals)``, or one axes for the
             spectrum alone. By default, a new figure with both. Drawn into given axes,
             the curves are labelled but the legend is left to you (``ax.legend()``).
-        components: The parts of the model drawn apart: ``True`` for every additive
-            component of the spectral models, or the names of what to draw, as a list or
-            as a mapping to their legend labels. A name is that of a source (a spectral
-            model or a background), or ``"<model>.<component>"`` for an additive component
-            of a spectral model. Parts given the same label are summed.
-        background: Draw the backgrounds, summed.
+        components: The parts of the model drawn apart: ``True`` for every source of
+            a contribution (each additive component of a spectral model), or the names of
+            what to draw, as a list or as a mapping to their legend labels. A name is that of a source (a spectral
+            model or any other source), or ``"<model>.<component>"`` for an additive
+            component of a spectral model. Parts given the same label are summed.
+        background: The names of the sources that make the background: drawn summed,
+            and left out of ``components=True``.
         residuals: ``"sigma"`` or ``"ratio"`` (data over model).
         y_type: What the counts become, as in [`plot_counts`][jaxspec.plot.plot_counts].
             An observation without response (a background fitted with the source) falls
@@ -218,8 +217,7 @@ def plot_ppc(
         raise ValueError(f"Unknown scale: {scale!r}. Must be one of {list(_SCALE_TO_AXES)}.")
     if residuals not in _RESIDUAL_LABELS:
         raise ValueError(f"Unknown residuals: {residuals!r}. Must be 'sigma' or 'ratio'.")
-    curves = _curves(result.model, name, components)
-    backgrounds = _parts(result.model, name)[2] if background else []
+    curves, backgrounds = _curves(result.model, name, components, background)
     expected = _expected_counts(result, name) if curves or backgrounds else {}
 
     fig, top, bottom, new = _panels(ax)
@@ -269,21 +267,27 @@ def plot_ppc(
     return fig
 
 
-def _plot_all(result: FitResult, *, components, **options) -> list[Figure]:
-    """``plot_ppc`` of every observation, each drawing the components that reach it: only a
-    name that reaches no observation raises."""
-    selected = dict.fromkeys(result.observations, components)
-    if components is not True and components:
-        labels = _labels(components)
-        reach = {name: _parts(result.model, name)[0] for name in result.observations}
-        known = set().union(*reach.values())
-        for key in labels:
+def _plot_all(result: FitResult, *, components, background=None, **options) -> list[Figure]:
+    """``plot_ppc`` of every observation, each drawing the components and the background
+    that reach it: only a name that reaches no observation raises."""
+    reach = {name: _parts(result.model, name)[0] for name in result.observations}
+    known = set().union(*reach.values())
+
+    def where(names) -> dict:
+        """``names`` for each observation, those that reach it."""
+        if names is True or not names:
+            return dict.fromkeys(result.observations, names)
+        given = _labels(names)
+        for key in given:
             if key not in known:
                 raise _unknown(key, known, "any observation")
-        selected = {
-            n: {k: v for k, v in labels.items() if k in names} for n, names in reach.items()
-        }
-    return [plot_ppc(result, name, components=selected[name], **options) for name in selected]
+        return {n: {k: v for k, v in given.items() if k in keys} for n, keys in reach.items()}
+
+    components, background = where(components), where(background)
+    return [
+        plot_ppc(result, name, components=components[name], background=background[name], **options)
+        for name in result.observations
+    ]
 
 
 # --- prior predictive -----------------------------------------------------------------

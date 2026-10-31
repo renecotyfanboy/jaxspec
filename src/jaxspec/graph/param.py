@@ -40,6 +40,13 @@ class Param:
     def __init__(self, value: Any = None, prior: Distribution | None = None, fixed: bool = False):
         self.value, self.prior, self.fixed = value, prior, fixed
 
+    @property
+    def shape(self) -> tuple:
+        """The shape of the parameter: of its value, or of its prior when it has none."""
+        if self.value is None and self.prior is not None:
+            return tuple(self.prior.shape())
+        return np.shape(self.value)
+
     def set(self, x: Any) -> None:
         """Free the parameter with the prior ``x``, a distribution, or fix it at ``x``, a
         number or an array."""

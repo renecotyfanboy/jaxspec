@@ -19,14 +19,6 @@ from ..graph.space import Channels
 from .response import Response, as_response, load_response
 
 
-class BackgroundScale(DiagonalNode):
-    """The ratio of the BACKSCAL of an observation to that of its background: what turns
-    the counts of a background model in its own region into counts in the observation.
-    A contribution through it is a background contribution."""
-
-    style = ("parallelogram", "#ececec")
-
-
 class Observation(DataNode):
     """Observed counts per channel, grouped: an output of the graph, and one Poisson factor
     of the likelihood.
@@ -69,12 +61,12 @@ class Observation(DataNode):
         channels: Channels,
         *,
         exposure: float,
-        grouping=None,
+        grouping: ArrayLike | scipy.sparse.sparray | MatrixNode | None = None,
         quality: ArrayLike | None = None,
         backscal: ArrayLike = 1.0,
         areascal: ArrayLike = 1.0,
         band: tuple[float, float] | None = None,
-        response=None,
+        response: Response | tuple | None = None,
         background_file: str | None = None,
         name: str = "obs",
     ):
@@ -105,8 +97,8 @@ class Observation(DataNode):
         cls,
         path: str | Path,
         *,
-        response=None,
-        grouping=None,
+        response: Response | tuple | None = None,
+        grouping: ArrayLike | scipy.sparse.sparray | MatrixNode | None = None,
         band: tuple[float, float] | None = None,
         name: str = "obs",
     ) -> Observation:
@@ -198,7 +190,7 @@ class Observation(DataNode):
         shape ``(2, n_groups)``."""
         return np.stack([self.groups.e_min, self.groups.e_max])
 
-    def background_scale(self, background: Observation) -> BackgroundScale:
+    def background_scale(self, background: Observation) -> DiagonalNode:
         """The node turning the counts of a model of ``background`` in its own region into
         counts here: the ratio of their BACKSCAL, a single number when it is the same in
         every channel. It goes after the response:
@@ -207,7 +199,30 @@ class Observation(DataNode):
             raise ValueError(f"{background.name} and {self.name} have different channels.")
         ratio = _uniform(np.nan_to_num(self.backscal / background.backscal))
         space = None if np.ndim(ratio) == 0 else self.channels
-        return BackgroundScale(f"{background.name}_to_{self.name}", ratio, space=space)
+        return DiagonalNode(f"{background.name}_to_{self.name}", ratio, space=space)
+
+    def counts_scale(self, background: Observation) -> DiagonalNode:
+        """The node turning expected counts of ``background``, grouped like this
+        observation, into expected counts here: the ratio of their exposure × AREASCAL ×
+        BACKSCAL, one per group, a single number when it is the same in every group. A
+        group gathering channels of different ratios is refused."""
+        if background.groups != self.groups:
+            raise ValueError(
+                f"{background.name} is not grouped like {self.name}: read it with "
+                f"grouping={self.name}.grouping."
+            )
+        ratio = _ratio(self, self.exposure_time, background, background.exposure_time)
+        grouping = self.grouping.sparse  # one row per group: its channels
+        values, starts = ratio[grouping.indices], grouping.indptr[:-1]
+        low, high = np.minimum.reduceat(values, starts), np.maximum.reduceat(values, starts)
+        if not np.allclose(low, high, rtol=1e-12, atol=0):
+            raise ValueError(
+                f"A group of {self.name} gathers channels of different ratios to "
+                f"{background.name}."
+            )
+        ratio = _uniform(low)
+        space = None if np.ndim(ratio) == 0 else self.groups
+        return DiagonalNode(f"{background.name}_to_{self.name}", ratio, space=space)
 
     def plot_grouping(self):
         """Show which channels each kept group gathers."""

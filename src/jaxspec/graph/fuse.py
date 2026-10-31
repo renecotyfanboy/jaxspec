@@ -36,9 +36,9 @@ def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
     """The resolved graph with each run of fixed linear nodes along its paths, the
     reprojections included, replaced by one node computing their product.
 
-    The factors that are a single number, fixed or free, commute: they are moved after
-    the run. Runs of the same content share their node, which multiplies all their
-    contributions at once.
+    The factors that are a single number, fixed or free, commute: they are moved before
+    the run, where contributions scaled differently can still be summed. Runs of the same
+    content share their node, which multiplies all their contributions at once.
     """
     resolved = resolve(graph)
     fused, shared = nx.MultiDiGraph(), {}
@@ -46,18 +46,19 @@ def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
     for label in labels(resolved):
         nodes, run, scalars = [], [], []
         for node in path_of(resolved, label):
-            if node.scalar:  # commutes: moved after the run
+            if node.scalar:  # commutes: moved before the run
                 scalars.append(node)
                 continue
             if node.operator() is not None and not plugged(resolved, node):
                 run.append(node)
                 continue
+            nodes += scalars
             if run:
                 key = tuple(part.key() for part in run)
                 if key not in shared:
                     shared[key] = fused_node(run)
                 nodes.append(shared[key])
-            nodes += [*scalars, node]
+            nodes.append(node)
             run, scalars = [], []
         fused.add_edges_from((u, v, label) for u, v in pairwise(nodes))
     for param, node, argument in resolved.edges(keys=True):

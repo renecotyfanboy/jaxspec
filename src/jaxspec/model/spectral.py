@@ -22,10 +22,12 @@ import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 
+from numpy.typing import ArrayLike
+
 from ..graph.node import DataNode, Node
 from ..graph.param import Param
 from ..graph.space import EnergyGrid, GridCache
-from ..graph.walk import arrays, connect, evaluate, parameter_nodes
+from ..graph.walk import arrays, connect, describe, evaluate, parameter_nodes
 from .abc import ModelComponent
 
 
@@ -52,7 +54,11 @@ class ComponentNode(Node):
         return self.component.parameters()
 
     def needs(self, space):
-        if isinstance(space, EnergyGrid) and space not in self.prepared:
+        if not isinstance(space, EnergyGrid):
+            raise TypeError(
+                f"{self.name} works on an energy grid, not on {describe(space) or space}."
+            )
+        if space not in self.prepared:
             prepared = self.component.prepare(space.e_low, space.e_high)
             if len(jax.tree.leaves(prepared)) != len(jax.tree.leaves(self.component)):
                 raise TypeError(f"{type(self.component).__name__}.prepare changed its arrays.")
@@ -259,7 +265,14 @@ class SpectralModel:
             paths[branch if not uses else f"{branch}#{uses + 1}"] = [node(use) for use in path]
         return paths
 
-    def photon_flux(self, e_low, e_high, *, params: Mapping | None = None, components=False):
+    def photon_flux(
+        self,
+        e_low: ArrayLike,
+        e_high: ArrayLike,
+        *,
+        params: Mapping | None = None,
+        components: bool = False,
+    ):
         """The photon flux of the model in each bin ``[e_low, e_high]``.
 
         Parameters:

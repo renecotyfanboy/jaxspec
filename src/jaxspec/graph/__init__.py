@@ -6,7 +6,7 @@ returns the same labels. `resolve` places the reprojections between energy grids
 """
 
 from .fuse import fuse
-from .node import DataNode, DiagonalNode, MatrixNode, Node, ParamNode, Reprojection
+from .node import DataNode, DiagonalNode, MatrixNode, Node, ParamNode, Reprojection, Values
 from .param import Param, Parametrised, param, param_set, to_param
 from .space import Channels, EnergyBins, EnergyGrid, LogGrid, log_grid
 from .walk import arrays, connect, evaluate, labels, parameter_nodes, path_of, plan, resolve
@@ -24,6 +24,7 @@ __all__ = [
     "ParamNode",
     "Parametrised",
     "Reprojection",
+    "Values",
     "arrays",
     "connect",
     "evaluate",

@@ -1,4 +1,4 @@
-"""The nodes of a graph, and the ones every graph uses: inputs, factors, matrices,
+"""The nodes of a graph, and the ones every graph uses: inputs, values, factors, matrices,
 reprojections and outputs."""
 
 from __future__ import annotations
@@ -13,8 +13,9 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.sparse
 
-from .param import Param, Parametrised
-from .space import EnergyGrid
+from . import _display
+from .param import Param, Parametrised, param
+from .space import Channels, EnergyGrid
 
 
 class Node(Parametrised):
@@ -34,7 +35,9 @@ class Node(Parametrised):
 
     For the fusion of fixed linear nodes, `operator` is the node as a fixed linear map on
     the host, when it is one; `scalar` tells whether it multiplies by a single number,
-    which commutes with everything; `key` identifies what it computes.
+    which commutes with everything; `key` identifies what it computes. A `linear` node
+    gives the sum of two values for their sum: contributions going through the same
+    linear nodes to the same output are summed before them (see `evaluate`).
 
     The arrays a node holds (matrices, tables) are its array leaves: compiled code
     receives them as arguments (see `jaxspec.graph.walk.arrays`).
@@ -44,6 +47,7 @@ class Node(Parametrised):
 
     scalar: ClassVar[bool] = False
     source: ClassVar[bool] = False
+    linear: ClassVar[bool] = False
     #: Whether compiled code receives the arrays of the node: an output does nothing with
     #: its own (an observation holds its counts and the nodes of its path).
     traced: ClassVar[bool] = True
@@ -97,6 +101,32 @@ class ParamNode(Node):
         return {}
 
 
+class Values(Node):
+    """A source of values on its space: what it gives is its parameter, fixed (an array) or
+    free (a Param with a prior), e.g. counts per group of an observation."""
+
+    values: Param = param(None)
+
+    source = True
+    style = ("box", "#fbe5d6")
+
+    def __init__(self, name: str, values: Any, space: Any):
+        self.name, self.space, self.values = name, space, values
+
+    def apply(self, flows: dict, spaces: dict, *, values) -> dict:
+        return {label: values for label in flows}
+
+    def _treescope_figures(self):
+        value, space = self.values.value, self.space
+        if not isinstance(space, Channels) or np.shape(value) != (len(space),):
+            return {}
+        return {
+            "values": lambda: _display.spectrum(
+                np.asarray(value, dtype=float), space.e_min, space.e_max, self.name, ""
+            )
+        }
+
+
 class DiagonalNode(Node):
     """Multiplies what goes through it: an effective area, an exposure, a ratio. An array
     factor is given on `space`; a single number works on any space. The factor is fixed,
@@ -104,6 +134,7 @@ class DiagonalNode(Node):
 
     factor: Any
 
+    linear = True
     style = ("box", "#e2f0d9")
 
     def __init__(self, name: str, factor: Any = 1.0, space: Any = None):
@@ -112,8 +143,8 @@ class DiagonalNode(Node):
 
     @property
     def scalar(self) -> bool:
-        value = self.factor.value if isinstance(self.factor, Param) else self.factor
-        return np.ndim(value) == 0
+        shape = self.factor.shape if isinstance(self.factor, Param) else np.shape(self.factor)
+        return shape == ()
 
     def operator(self):
         return None if isinstance(self.factor, Param) else self.factor
@@ -133,6 +164,7 @@ class MatrixNode(Node):
     sparse: Any = eqx.field(static=True)  # the same matrix on the host, for the fusion
     content: tuple = eqx.field(static=True)
 
+    linear = True
     style = ("box", "#e6e1f5")
 
     def __init__(self, name: str, matrix: Any, space: Any = None, output_space: Any = None):
@@ -159,11 +191,13 @@ class MatrixNode(Node):
         return self.matrix @ x
 
     def apply(self, values: dict, spaces: dict, **params) -> dict:
-        # {label: self.f(x)}, with every contribution in a single product.
+        # {label: self.f(x)}, with every contribution in a single product. The matrix stays
+        # on the left: with its transpose, XLA copies it at every call.
         if not values:
             return {}
-        stacked = jnp.stack(list(values.values()))  # (contributions, n_in)
-        return dict(zip(values, jnp.unstack(stacked @ self.matrix.T)))
+        stacked = jnp.stack(list(values.values()))  # (contributions, ..., n_in)
+        product = jnp.tensordot(self.matrix, stacked, axes=([1], [-1]))
+        return dict(zip(values, jnp.unstack(jnp.moveaxis(product, 0, -1))))
 
 
 class Reprojection(Node):
@@ -177,6 +211,7 @@ class Reprojection(Node):
     columns: np.ndarray
     shares: np.ndarray
 
+    linear = True
     style = ("box", "#f6e3ef")
 
     def __init__(self, space: EnergyGrid, target: EnergyGrid, name: str = "reprojection"):
@@ -211,6 +246,7 @@ class DataNode(Node):
     """An output of the graph, on its space: `evaluate` returns what reaches it."""
 
     traced = False
+    linear = True
     style = ("cylinder", "#fff2c2")
     brackets = ("[(", ")]")
 

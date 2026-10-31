@@ -82,7 +82,8 @@ def test_a_fixed_parameter_takes_the_value_given(observations):
     once = fakeit(model, {}, apply_stat=False)["PN"]
     given = fakeit(model, {"src.tbabs_1.nh": np.array([0.1, 0.5])}, apply_stat=False)["PN"]
 
-    np.testing.assert_array_equal(given[0], once)
+    # In a batch, the product runs another kernel: the same counts, to the rounding.
+    np.testing.assert_allclose(given[0], once, rtol=1e-12)
     assert not np.allclose(given[1], once)
 
 
@@ -93,7 +94,7 @@ def test_fixed_parameters_alone_keep_their_batch_axes(observations):
 
     expected = fakeit(model, {"src.powerlaw_1.alpha": np.full((5, 2), 2.0)}, apply_stat=False)
     assert expected["PN"].shape == (5, 2, *once.shape)
-    np.testing.assert_array_equal(expected["PN"][3, 1], once)
+    np.testing.assert_allclose(expected["PN"][3, 1], once, rtol=1e-12)
 
 
 def test_prior_samples_simulate_with_derived_quantities(observations):

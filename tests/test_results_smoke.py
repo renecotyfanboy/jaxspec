@@ -112,7 +112,7 @@ def test_plot_ppc_y_types(quick_result, y_type):
     "kwargs",
     [
         {"components": True},
-        {"background": True},
+        {"background": "src.powerlaw_1"},
         {"residuals": "ratio"},
         {"step": True},
         {"min_counts": 10},
@@ -193,17 +193,17 @@ def record_contributions(monkeypatch) -> list:
 def test_plot_ppc_draws_the_contributions_once(quick_bkg_result, monkeypatch):
     """Once per figure with overlays, so that its components and background share a pass."""
     calls = record_contributions(monkeypatch)
-    quick_bkg_result.plot_ppc(components=True, background=True)
+    quick_bkg_result.plot_ppc(components=True, background="bkg")
 
     assert sorted(calls) == ["MOS1", "MOS2", "PN", "PN_bkg"]
 
 
 def test_plot_ppc_draws_only_the_figures_with_an_overlay(quick_bkg_result, monkeypatch):
-    """Without components, only the figure with a background evaluates the model."""
+    """Without components, only the figures the background reaches evaluate the model."""
     calls = record_contributions(monkeypatch)
-    quick_bkg_result.plot_ppc(background=True)
+    quick_bkg_result.plot_ppc(background="bkg")
 
-    assert calls == ["PN"]
+    assert calls == ["PN", "PN_bkg"]
 
 
 def test_expected_counts_of_each_path(quick_bkg_result):
@@ -224,7 +224,7 @@ def test_plot_ppc_without_overlay_draws_no_contribution(quick_result, monkeypatc
 
     calls = []
     monkeypatch.setattr(_predictive, "_expected_counts", lambda *args: calls.append(args))
-    quick_result.plot_ppc(background=True)
+    quick_result.plot_ppc()
 
     assert not calls
 
@@ -255,7 +255,7 @@ def test_the_background_observation_is_a_likelihood_factor(quick_bkg_result):
 
 def test_plot_ppc_with_background(quick_bkg_result):
     """One figure per factor, the background observation's included."""
-    assert len(quick_bkg_result.plot_ppc(background=True)) == len(OBSERVATIONS) + 1
+    assert len(quick_bkg_result.plot_ppc(background="bkg")) == len(OBSERVATIONS) + 1
 
 
 def test_plot_ppc_draws_each_name_where_it_reaches(quick_bkg_result):

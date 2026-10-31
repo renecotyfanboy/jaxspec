@@ -41,7 +41,7 @@ def test_a_path_goes_through_the_response_exposure_and_grouping(observations):
         "PN_grouping",
         "PN",
     ]
-    by_hand = Model().add_path(source(), *pn.response, pn)
+    by_hand = Model().add_path(source(), *pn.response, pn.exposure, pn.grouping, pn)
     assert labels(by_hand.graph) == labels(model.graph)
 
 
@@ -152,7 +152,7 @@ def test_a_response_without_arf(observations):
 
 
 def test_spaces_that_do_not_match_are_named(observations):
-    model = Model().add_path(source(), *observations["PN"].response, observations["MOS1"])
+    model = Model().add(observations["MOS1"], source(), response=observations["PN"].response)
 
     with pytest.raises(TypeError, match="PN_rmf gives .* channels, MOS1_exposure takes"):
         model.forward()

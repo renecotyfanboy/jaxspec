@@ -64,7 +64,7 @@
 
     ---
 
-    Priors, fixed values, shared and linked parameters, and your own NumPyro model.
+    Priors, fixed values, shared parameters, and your own NumPyro model.
 
 -   [__Table models__](table_models.md)
 

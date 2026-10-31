@@ -20,11 +20,13 @@ import numpyro.distributions as dist
 
 from ..graph.draw import draw, to_mermaid
 from ..graph.fuse import fuse
+from ..graph.node import Values
 from ..graph.param import Param
 from ..graph.walk import arrays, connect, evaluate, labels, parameter_nodes, plan, resolve
 from ..model.abc import ModelComponent
 from ..model.spectral import SpectralModel
 from .observation import Observation
+from .response import Response, as_response
 
 
 class Model:
@@ -38,8 +40,7 @@ class Model:
     ```python
     model = Model()
     model.add(pn, src)                                    # src through pn's response
-    model.add(pn_bkg, bkg)                                # a background in its region
-    model.add(pn, bkg, pn.background_scale(pn_bkg))       # and in the source's
+    model.add_background(pn, pn_bkg, bkg)                 # a background model, in both regions
     model.set_parameters({"src.powerlaw_1.alpha": dist.Uniform(0, 5)})
     ```
     """
@@ -59,27 +60,25 @@ class Model:
     # --- building -----------------------------------------------------------------
 
     def add_path(self, *nodes, label: str | None = None) -> Model:
-        """Add the paths from a source to an observation.
+        """Add the paths through ``nodes``, from a source to an output, as written.
 
         A spectral model (or a component) at the start gives one path per additive
-        component, labelled ``<label>/<branch>``. An observation at the end adds its
-        exposure and its grouping. ``None`` nodes are skipped. Nothing is added when the
-        paths are refused.
+        component, labelled ``<label>/<branch>``. ``None`` nodes are skipped. Nothing is
+        added when the paths are refused.
         """
         nodes = [node for node in nodes if node is not None]
         if len(nodes) < 2:
             raise ValueError("A path goes from a source to an output.")
-        first, *middle, last = nodes
+        first, *rest = nodes
         if isinstance(first, ModelComponent):  # one model of it, however often it is added
             first = self._alone.setdefault(first, SpectralModel.from_component(first))
-        tail = [last.exposure, last.grouping, last] if isinstance(last, Observation) else [last]
         if isinstance(first, SpectralModel):
             first = self._named(first)
-            label = label or f"{last.name}/{first.name}"
-            paths = {f"{label}/{b}": [*path, *middle, *tail] for b, path in first.paths.items()}
+        label = label or f"{rest[-1].name}/{first.name}"
+        if isinstance(first, SpectralModel):
+            paths = {f"{label}/{b}": [*path, *rest] for b, path in first.paths.items()}
         else:
-            label = label or f"{last.name}/{first.name}"
-            paths = {label: [first, *middle, *tail]}
+            paths = {label: [first, *rest]}
 
         known = set(labels(self.graph))
         for name in paths:
@@ -97,12 +96,58 @@ class Model:
         self._reset()
         return self
 
-    def add(self, observation: Observation, source, *nodes, label: str | None = None) -> Model:
-        """Add the paths of ``source`` (a spectral model or a component) through the
-        response of ``observation`` into it, with ``nodes`` after the response."""
-        if observation.response is None:
-            raise ValueError(f"{observation.name} has no response: use add_path.")
-        return self.add_path(source, *observation.response, *nodes, observation, label=label)
+    def add(
+        self,
+        observation: Observation,
+        source,
+        *nodes,
+        response: Response | tuple | None = None,
+        label: str | None = None,
+    ) -> Model:
+        """Add the paths of ``source`` (a spectral model or a component) into
+        ``observation``: through its response, or ``response``, then ``nodes``, then its
+        exposure and its grouping."""
+        response = observation.response if response is None else as_response(response)
+        if response is None:
+            raise ValueError(f"{observation.name} has no response: give one, response=...")
+        tail = (observation.exposure, observation.grouping, observation)
+        return self.add_path(source, *response, *nodes, *tail, label=label)
+
+    def add_background(self, observation: Observation, background: Observation, source=None):
+        """Add the background of ``observation``, measured in ``background``, as given:
+
+        - nothing: the measured counts, as a fixed expectation;
+        - a distribution: one free value per group, the expected counts of ``background``,
+          with this prior. They face its counts, and enter ``observation`` scaled to its
+          region;
+        - a spectral model (or a component): its paths through the response of
+          ``background`` into it, and through that of ``observation``, scaled by the
+          ratio of their BACKSCAL, into it.
+
+        For counts, ``background`` must be grouped like ``observation``
+        (``Observation.from_file(..., grouping=observation.grouping)``); they enter it
+        through `Observation.counts_scale`, from a `Values` source named
+        ``<background>_counts``. Nothing is added when the paths are refused.
+        """
+        trial = self.copy()  # every path or none
+        if source is None or isinstance(source, dist.Distribution):
+            scale = observation.counts_scale(background)
+            measured = np.asarray(background.grouped_counts, dtype=np.float64)
+            values = measured if source is None else Param(measured + 1.0, prior=source)
+            counts = Values(f"{background.name}_counts", values, observation.groups)
+            if source is not None:
+                trial.add_path(counts, background)
+            trial.add_path(counts, scale, observation)
+        elif isinstance(source, SpectralModel | ModelComponent):
+            trial.add(background, source)
+            trial.add(observation, source, observation.background_scale(background))
+        else:
+            raise TypeError(
+                "A background is given by nothing (the measured counts), a distribution "
+                f"(free counts) or a spectral model, not {type(source).__name__}."
+            )
+        vars(self).update(vars(trial))
+        return self
 
     def _named(self, model: SpectralModel) -> SpectralModel:
         """The model under its own name, or ``model_<n>``; one model per name."""
@@ -195,7 +240,13 @@ class Model:
             self._arrays = {"nodes": arrays(self.evaluated), "data": data}
         return self._arrays
 
-    def forward(self, values: Mapping[str, Any] | None = None, arrays=None, *, components=False):
+    def forward(
+        self,
+        values: Mapping[str, Any] | None = None,
+        arrays: Mapping[str, Any] | None = None,
+        *,
+        components: bool = False,
+    ):
         """Expected counts per observation, ``{name: counts per group}``.
 
         Parameters:
@@ -236,7 +287,7 @@ class Model:
             )
         arrays = self.arrays if arrays is None else arrays
         values = {
-            name: p.value if p.prior is None else numpyro.sample(name, _shaped(p.prior, _shape(p)))
+            name: p.value if p.prior is None else numpyro.sample(name, _shaped(p.prior, p.shape))
             for name, p in parameters.items()
         }
         by_param = {parameters[name]: value for name, value in values.items()}
@@ -260,7 +311,7 @@ class Model:
     def array_to_dict(self, theta) -> dict:
         """Split a flat vector of free parameters (ordered by `parameter_names`)."""
         parameters = self.parameters
-        shapes = {name: _shape(parameters[name]) for name in self.parameter_names}
+        shapes = {name: parameters[name].shape for name in self.parameter_names}
         splits = np.cumsum([math.prod(shape) for shape in shapes.values()])[:-1]
         return {
             name: part.reshape(shape)
@@ -338,11 +389,6 @@ def _unknown(name: str, known) -> str:
     )
 
 
-def _shape(param: Param) -> tuple:
-    """The shape of a parameter: of its value, or of its prior when it has none."""
-    return np.shape(param.value) if param.value is not None else tuple(param.prior.shape())
-
-
 def _shaped(prior, shape: tuple):
     """``prior`` as the distribution of one site of ``shape``: expanded to the batch
     dimensions it lacks, all of them made event dimensions."""
@@ -372,7 +418,7 @@ def fakeit(model: Model, values: dict, *, rng_key: int = 0, apply_stat: bool = T
     if given:
         name, value = next(iter(given.items()))
         shape = np.shape(value)
-        for n in reversed(shape[: len(shape) - len(_shape(parameters[name]))]):
+        for n in reversed(shape[: len(shape) - len(parameters[name].shape)]):
             forward = jax.vmap(forward, axis_size=n)
     expected = forward({k: jnp.asarray(v) for k, v in given.items()})
     if not apply_stat:

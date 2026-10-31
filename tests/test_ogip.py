@@ -176,7 +176,7 @@ def test_areascal_scales_the_counts_of_the_source():
     model = Model()
     model.add(full, source)
     model.add(scaled, source)
-    model.add_path(source, *instrument, by_hand)
+    model.add_path(source, *instrument, by_hand.exposure, by_hand.grouping, by_hand)
 
     counts = model.forward()
 

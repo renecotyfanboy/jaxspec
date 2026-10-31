@@ -52,9 +52,9 @@ class Gsmooth(ConvolutionComponent):
     move into the grid. Spreading each bin from its middle widens a line by the square
     of the bin width over 12.
 
-    Parameters:
-        sigma: The width at 6 keV, in keV.
-        index: How the width changes with energy.
+    !!! abstract "Parameters"
+        * $\sigma$ (`sigma`) $\left[\mathrm{keV}\right]$ : Width at 6 keV
+        * `index` $\left[\text{dimensionless}\right]$ : How the width changes with energy
     """
 
     sigma: Param = param(0.01)
@@ -123,14 +123,14 @@ class LogConvolution(ConvolutionComponent):
 
 
 class Vbroad(LogConvolution):
-    """Velocity broadening: each photon is moved in ln E by a velocity of Gaussian
+    r"""Velocity broadening: each photon is moved in ln E by a velocity of Gaussian
     dispersion `sigma`, over c.
 
     Velocities beyond ±`v_max` are cut: keep `v_max` above five times the largest sigma,
     or the kernel loses flux.
 
-    Parameters:
-        sigma: The velocity dispersion, in km/s.
+    !!! abstract "Parameters"
+        * $\sigma$ (`sigma`) $\left[\mathrm{km/s}\right]$ : Velocity dispersion
     """
 
     sigma: Param = param(100.0)
@@ -144,13 +144,13 @@ class Vbroad(LogConvolution):
 
 
 class Zashift(LogConvolution):
-    """A redshift, as XSPEC's zashift: the energy of each photon divided by 1 + z, the
+    r"""A redshift, as XSPEC's zashift: the energy of each photon divided by 1 + z, the
     photons kept.
 
     z is between 1 / (1 + `z_max`) - 1 and `z_max`.
 
-    Parameters:
-        z: The redshift.
+    !!! abstract "Parameters"
+        * $z$ (`z`) $\left[\text{dimensionless}\right]$ : Redshift
     """
 
     z: Param = param(0.0)

@@ -1,74 +1,80 @@
 # Internal working of `jaxspec`
 
-## Three packages
+## Four packages
 
+- `jaxspec.graph` is the engine: the parameters, the energy grids, the nodes and the
+  walk that evaluates them. It knows nothing of spectra or files.
 - `jaxspec.data` reads the files: [OGIP](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/node5.html)
   spectra, ARFs and RMFs. It knows nothing of models.
-- `jaxspec.model` holds everything that has parameters: spectral components and models,
-  the [instrument effects][jaxspec.model.instrument.InstrumentEffect] and
-  [`Scale`][jaxspec.model.instrument.Scale].
-- `jaxspec.forward` builds, from what `data` reads, the nodes that turn a spectrum into
-  counts (energy grids, instruments, observations), and the graph that connects them to
-  the models: [`Model`][jaxspec.forward.model.Model].
+- `jaxspec.model` holds the spectral components, the operators (convolutions) and the
+  spectral models.
+- `jaxspec.forward` builds, from what `data` reads, the nodes of an observation (its
+  effective area, its redistribution, its exposure, its grouping, its counts) and the
+  graph that connects them to the spectral models: [`Model`][jaxspec.forward.model.Model].
 
-## Nodes and paths
+## Contributions and paths
 
-Everything in the graph is a node. A path starts at a spectral model (or at counts,
-for a background) and ends at an observation. Along the path, each node takes what the
-previous one gives:
+A model is a graph of nodes. Each contribution is a path from a source, an additive
+component, to an output, an observation. A spectral model gives one contribution per
+additive component: `Tbabs() * (Powerlaw() + Blackbodyrad())` gives two, the power law
+then the absorption, and the black body then the absorption. Each use of a component is
+one node: here a single node of `Tbabs`, which both contributions go through.
 
 ```mermaid
 flowchart LR
-    M("Spectral model");
-    I("Instrument");
-    E("Exposure");
-    O("Observation");
-    M --> |" spectrum "| I;
-    I --> |" rate per channel "| E;
-    E --> |" counts per channel "| O;
+    P("powerlaw");
+    B("blackbody");
+    T{{"tbabs"}};
+    A("ARF");
+    R("RMF");
+    E[/"exposure"/];
+    G("grouping");
+    O[("observation")];
+    P --> T;
+    B --> T;
+    T --> A;
+    A --> R;
+    R --> E;
+    E --> G;
+    G --> O;
 ```
 
-An instrument integrates the spectrum over its energy grid, then applies its effective
-area and its redistribution. Its effects act at their step of this response: the
-energies the model is evaluated at, a factor per energy bin, the rate reaching the
-detector, the redistribution, or the rate per channel.
+The edges carry the label of their contribution, `<observation>/<model>/<component>`. A
+node receives one value per contribution going through it and gives back as many: a
+factor multiplies each of them, a matrix multiplies all of them at once. What reaches an
+observation is summed; `model.forward(components=True)` gives each contribution apart.
 
-`add_path` checks each step when the path is added, and the error names the node that
-cannot take its input. Every observation that receives a path is one Poisson factor of
-the likelihood; its counts are grouped as in the file.
+A background is two contributions of its model: one through the background spectrum,
+and one through the source spectrum, scaled by the ratio of their extraction areas.
+
+## Grids
+
+Each node says on which space it takes its input. The effective area and the
+redistribution take their energy grid, the grouping its channels. A component or a
+factor takes the space of the node after it, so that nothing is converted: a source is
+integrated directly on the grid of the response. A convolution takes a grid of its own,
+wider than the one after it, or uniform in ln E for a velocity. When a node gives
+another grid than the next one takes, the flux is reprojected from one to the other.
+`model.plan()` tells the grid of each source and the reprojections.
 
 ## Parameters
 
-A parameter is a [`Param`][jaxspec.model.node.Param] held by a node: an initial value,
-and a prior or a fixed value. The same `Param` on several nodes is one parameter. The
-parameter table of the model names each one after the first path added that reaches it,
-and records the changes made afterwards: nodes and parameters themselves never change.
-A fixed parameter can only be given its own value.
+A parameter is a [`Param`][jaxspec.graph.param.Param]: a value, and a prior when it is
+free. Components and nodes hold theirs, and `set_parameters` changes them in place. The
+same `Param` in several places is one parameter of the model, named after the first node
+it feeds.
 
 ## Evaluation
 
 Everything that does not depend on the parameters is computed once, when the model is
-first evaluated. The fixed steps of a path (area, redistribution, exposure, grouping)
-become a single matrix, and each spectral model is evaluated once per energy grid,
-whatever the number of observations using it. An evaluation is then one spectrum per
-model and grid, and one matrix product per path.
+first evaluated: the grids, the reprojections, and the products of the fixed steps of
+each path (area, redistribution, grouping) into a single matrix. Single numbers, such as
+the exposures, are applied before it. Paths through the same response into observations
+grouped alike share this matrix, which multiplies their contributions at once.
 
-A spectral model has a graph of its own, which records how its components combine. It
-is computed as it is written: each component once, then one operation for each `+` and
-`*` (`Tbabs() * (a + b)` is one sum and one product). This graph is kept apart from the
-graph of the model. There, a node is an object and a path is a chain of steps. In a
-spectral model, a node is one use of a component (`p + p` counts `p` twice) and an
-operation combines two spectra: for the graph of the model, a spectral model is a single
-node, where paths start.
-
-The graph also shows which work paths share. Spectral models of the same structure
-(same components, written and sharing their parameters the same way) are evaluated
-together, in one vectorised call.
-Observations grouped alike and seen through the same response share one matrix, the
-exposure of each being applied apart: their spectra are stacked and folded in a single
-product. The effects of an instrument apply
-between these steps, and everything entering an instrument for one observation is
-summed before its effects on the rate (such as pile-up), which may not be linear.
+When only the total counts are needed, as in a fit, the contributions that go on through
+the same steps to the same observation are summed as soon as they meet: the matrix then
+multiplies one spectrum per observation, not one per contribution.
 
 The arrays of the model (matrices, tables of the components, observed counts) are
 passed to the compiled functions as arguments, `model.arrays`, rather than embedded in

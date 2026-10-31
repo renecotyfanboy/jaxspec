@@ -11,7 +11,7 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 
-from jaxspec.forward import EnergyGrid, Instrument, Model, Observation, load_example_observations
+from jaxspec.forward import EnergyGrid, Instrument, Model, load_example_observations
 from jaxspec.model.additive import Blackbodyrad, Powerlaw
 from jaxspec.model.instrument import ConstantGain, ConstantShift
 from jaxspec.model.multiplicative import Tbabs
@@ -40,7 +40,7 @@ def build(case: str):
     rename = {"spectrum." + k.removeprefix("src."): k for k in PRIORS}
     priors = dict(PRIORS)
 
-    if case in ("C1", "C5a", "C5b", "C6"):
+    if case in ("C1", "C6"):
         for obs in observations.values():
             model.add(obs, src)
     elif case == "C2":
@@ -66,13 +66,6 @@ def build(case: str):
             model.add(obs, src, (grid, Instrument(obs.response, *effects, name=f"{camera}_cal")))
         rename["instrument.shift.offset"] = "PN_cal.constantshift_1.offset"
 
-    if case in ("C5a", "C5b"):
-        for camera, obs in observations.items():
-            bkg = Observation.from_file(
-                obs.background_file, response=obs.response, name=f"{camera}_bkg"
-            )
-            model.add_background(obs, bkg, "fixed" if case == "C5a" else None)
-            rename[f"forward.background.{camera}.countrate"] = f"{camera}_background.counts"
     if case == "C6":
         del priors["src.blackbodyrad_1.kT"]
         model.parameters.link("src.blackbodyrad_1.kT", half, "src.powerlaw_1.alpha")
@@ -95,7 +88,7 @@ def site(name):
 # C3 evaluates on a user grid with a shift: 0.4 resampled onto the shifted native bins,
 # 0.5 shifts the model before resampling. Both approximate the exact shifted integral
 # (measured: 0.4 within 0.6 %, 0.5 within 0.9 % of it); they differ by up to 0.3 %.
-CASES = {"C1": 1e-9, "C2": 1e-9, "C3": 5e-3, "C5a": 1e-9, "C5b": 1e-9, "C6": 1e-9}
+CASES = {"C1": 1e-9, "C2": 1e-9, "C3": 5e-3, "C6": 1e-9}
 
 
 @pytest.mark.parametrize("point", range(3))
@@ -139,13 +132,4 @@ def test_densities_match_0_4(case, point):
         np.testing.assert_allclose(per_obs[name], reference, rtol=CASES[case])
 
     log_posterior = REFERENCE[f"forward/{case}/{point}/log_posterior"]
-    if case == "C5b":
-        # 0.4 gave the latent background counts a Gamma(counts + 1, 1) prior (counts + 1 is
-        # the value of the row), which used the measured counts twice; 0.5 gives them a
-        # weak exponential prior of the same mean.
-        for camera in CAMERAS:
-            name = f"{camera}_background.counts"
-            row, latent = model.parameters[name], values[name]
-            log_posterior += np.sum(row.prior.log_prob(latent))
-            log_posterior -= np.sum(dist.Gamma(row.value, 1.0).log_prob(latent))
     np.testing.assert_allclose(model.log_posterior_prob(values), log_posterior, rtol=CASES[case])

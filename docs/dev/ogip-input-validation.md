@@ -37,9 +37,9 @@ OGIP unit. A column in an incompatible unit is refused by name.
 - `STAT_ERR` without `POISSERR = T`, or `POISSERR = F` (errors computed by a pipeline, as
   CIAO's Gehrels errors), are read with a warning: the likelihood is Poisson on the counts.
 - `BACKSCAL` and `AREASCAL` are read from the header or per channel. `AREASCAL`
-  multiplies the expected counts of the sources of an observation, after the instrument
-  (pile-up included) and before grouping. The ratio to a background is applied per
-  channel, so a group never averages different ratios.
+  multiplies, with the exposure time, every contribution to an observation, after the
+  response and before grouping. The ratio of the `BACKSCAL` of an observation to that of
+  its background is applied per channel, so a group never averages different ratios.
 - The exposure must be a positive number of seconds.
 - The files a header names (`RESPFILE`, `ANCRFILE`, `BACKFILE`) are looked for next to
   the spectrum, by their exact name or its `.gz`, never a backup sharing the prefix; an

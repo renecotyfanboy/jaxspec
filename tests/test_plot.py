@@ -352,7 +352,9 @@ def test_ppc_component_summed_as_asked(quick_result):
     """A curve asked twice under one label, or by overlapping names, is counted once."""
     from jaxspec.plot import _predictive
 
-    parts = _predictive._curves(quick_result.model, "PN", {"src": "all", "src.powerlaw_1": "all"})
+    parts, _ = _predictive._curves(
+        quick_result.model, "PN", {"src": "all", "src.powerlaw_1": "all"}
+    )
 
     assert len(parts["all"]) == 2
 
@@ -423,19 +425,20 @@ def test_ppc_overlays_of_an_observation_leave_the_others_out(observations):
     assert flops(one_observation) < 0.5 * flops(jax.jit(everything))
 
 
-def test_ppc_background_of_the_source_only(quick_bkg_result):
-    """The background model shows as a background on the source, not on the background
-    spectrum, where it is the model."""
-    assert "Background" in legend_texts(plot_ppc(quick_bkg_result, "PN"))
-    assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, "PN_bkg"))
-    assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, "PN", background=False))
+def test_ppc_background_is_what_is_named_so(quick_bkg_result):
+    """The sources named as the background are drawn summed, and left out of the
+    components."""
+    assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, "PN"))
+    legend = legend_texts(plot_ppc(quick_bkg_result, "PN", components=True, background="bkg"))
+    assert "Background" in legend and "powerlaw_1 (bkg)" not in legend
+    assert "powerlaw_1 (src)" in legend
 
 
 def test_ppc_photon_flux_without_response_falls_back(observations):
     pn = observations[0]
     bare = Observation(pn.counts, pn.channels, exposure=pn.exposure_time, name="bare")
     source = Powerlaw(alpha=dist.Uniform(1, 3), norm=dist.LogUniform(1e-5, 1e-3)).named("src")
-    model = Model().add_path(source, *pn.response, bare)  # no response of its own
+    model = Model().add(bare, source, response=pn.response)  # no response of its own
     draws = model.prior_samples(num_samples=4)
     predictive = fakeit(model, draws)["bare"]
     inference_data = az.from_dict(
@@ -473,7 +476,7 @@ def test_parts_follow_the_contributions_of_forward(observations):
     model = Model().add(pn, source_model()).add(bkg, particles)
     model.add(pn, particles, pn.background_scale(bkg))
 
-    names, components, background = _parts(model, "PN")
+    names, components = _parts(model, "PN")
     assert set(names) == {
         "src",
         "src.powerlaw_1",
@@ -482,5 +485,5 @@ def test_parts_follow_the_contributions_of_forward(observations):
         "particles.powerlaw_1",
     }
     assert set().union(*names.values()) == set(model.forward(components=True)["PN"])
-    assert set(components) == {"powerlaw_1", "blackbodyrad_1"}
-    assert names["particles"] == background == ["PN/particles/powerlaw_1"]
+    assert set(components) == {"powerlaw_1 (src)", "blackbodyrad_1 (src)", "powerlaw_1 (particles)"}
+    assert names["particles"] == ["PN/particles/powerlaw_1"]

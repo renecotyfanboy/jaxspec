@@ -42,11 +42,12 @@ def annotations(graph) -> dict:
     reprojections placed between two nodes."""
     resolved = resolve(graph)
     spaces, found = resolved.graph["spaces"], collections.defaultdict(set)
+    outputs = _outputs(resolved)
     for label in labels(resolved):
         path = path_of(resolved, label)
         for u, v in pairwise(path):
             if u.source:
-                found[u, v].add(f"on {describe(spaces[u, label])}")
+                found[u, v].add(f"on {describe(spaces[u, label], outputs)}")
         for u, between, v in zip(path, path[1:], path[2:]):
             if isinstance(between, Reprojection):
                 found[u, v].add("reprojected")

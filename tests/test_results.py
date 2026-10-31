@@ -177,21 +177,21 @@ def test_a_parameter_that_never_moved_has_not_converged(observations):
 @pytest.mark.slow
 def test_plot_ppc(get_result_list):
     for result in get_result_list[1]:
-        result.plot_ppc(components=True, background=False)
+        result.plot_ppc(components=True)
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("rebin", ["min_counts", "grouping"])
 def test_plot_rebin(get_result_list, rebin):
     result = get_result_list[1][0]
-    result.plot_ppc(components=True, background=False, **{rebin: 10})
+    result.plot_ppc(components=True, **{rebin: 10})
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("scale", ["linear", "semilogx", "semilogy", "loglog"])
 def test_plot_scales(get_result_list, scale):
     result = get_result_list[1][0]
-    result.plot_ppc(components=True, background=False, scale=scale)
+    result.plot_ppc(components=True, scale=scale)
 
 
 @pytest.mark.slow

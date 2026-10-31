@@ -35,8 +35,8 @@ nav:
     - Additive models: references/additive.md
     - Multiplicative models: references/multiplicative.md
     - Table models: references/tabulated.md
-    - Instrument models: references/instrument.md
     - Forward model: references/forward.md
+    - Graph engine: references/graph.md
     - Data readers: references/data.md
     - Fitting: references/fitting.md
     - Result containers: references/results.md

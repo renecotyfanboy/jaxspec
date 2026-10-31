@@ -18,6 +18,7 @@ from jaxspec.graph import (
     Node,
     Param,
     Reprojection,
+    Values,
     arrays,
     connect,
     evaluate,
@@ -140,8 +141,31 @@ def products(fn, *args):
 
 def test_a_matrix_multiplies_its_contributions_at_once():
     graph = two_sources()
-    # One (2, n) product per matrix, whatever the number of contributions.
-    assert products(lambda: evaluate(graph)) == [(2, 5), (2, 3)]
+    # One (n, 2) product per matrix, whatever the number of contributions.
+    assert products(lambda: evaluate(graph, components=True)) == [(5, 2), (3, 2)]
+
+
+class Square(Node):
+    """A toy node that is not linear."""
+
+    def f(self, x, **params):
+        return x**2
+
+
+def test_contributions_going_on_together_are_summed():
+    graph = two_sources()
+    # From the area on, both go through the same linear nodes: their sum reaches the
+    # matrices.
+    assert products(lambda: evaluate(graph)) == [(5, 1), (3, 1)]
+
+    graph, (area, *rest), counts = nx.MultiDiGraph(), instrument("A"), DataNode("A", GROUPS)
+    square = Square(name="square")
+    for name, level in (("src", 1.0), ("bkg", 0.1)):
+        connect(graph, [Flat(name=name, level=level), area, square, *rest, counts], name)
+    parts = evaluate(graph, components=True)["A"]
+    # A node that is not linear receives each contribution: they are summed after it.
+    np.testing.assert_allclose(evaluate(graph)["A"], parts["src"] + parts["bkg"], rtol=1e-12)
+    assert products(lambda: evaluate(graph)) == [(5, 1), (3, 1)]
 
 
 def test_the_fused_graph_computes_the_same():
@@ -150,15 +174,15 @@ def test_the_fused_graph_computes_the_same():
 
     np.testing.assert_allclose(evaluate(fused)["A"], evaluate(graph)["A"], rtol=1e-12)
     # The fixed run is one product, shared by both contributions; the exposure, a single
-    # number, comes after it.
+    # number, comes before it.
     assert [node.name for node in path_of(fused, "src")] == [
         "src",
-        "A_arf·A_rmf·A_grouping",
         "A_exposure",
+        "A_arf·A_rmf·A_grouping",
         "A",
     ]
-    assert path_of(fused, "src")[1] is path_of(fused, "bkg")[1]
-    assert products(lambda: evaluate(fused)) == [(2, 3)]
+    assert path_of(fused, "src")[2] is path_of(fused, "bkg")[2]
+    assert products(lambda: evaluate(fused, components=True)) == [(3, 2)]
 
 
 def test_runs_of_the_same_content_share_their_node():
@@ -238,6 +262,16 @@ def test_a_parameter_is_one_node_named_after_the_first_it_feeds():
 
     with pytest.raises(ValueError, match="'src.level'"):
         connect(graph, [Flat(name="src"), DataNode("C", COARSE)], "C")
+
+
+def test_a_source_of_values_gives_its_parameter():
+    graph = nx.MultiDiGraph()
+    counts = Values("counts", Param(np.ones(3), prior=dist.Exponential(1.0)), space=GROUPS)
+    connect(graph, [counts, DiagonalNode("ratio", 0.5), DataNode("A", GROUPS)], "A")
+
+    assert list(parameter_nodes(graph)) == ["counts.values"]
+    given = evaluate(graph, {"counts.values": np.arange(3.0)})["A"]
+    np.testing.assert_allclose(given, 0.5 * np.arange(3.0), rtol=1e-12)
 
 
 def test_set_parameters_frees_or_fixes_in_place():

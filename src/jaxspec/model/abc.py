@@ -200,7 +200,9 @@ class AdditiveComponent(ModelComponent):
 
         return flux
 
-    def photon_flux(self, e_low, e_high, *, params: dict | None = None, n_points: int = 2):
+    def photon_flux(
+        self, e_low: ArrayLike, e_high: ArrayLike, *, params: dict | None = None, n_points: int = 2
+    ):
         """The photon flux of the component alone in each bin ``[e_low, e_high]``.
 
         Parameters:

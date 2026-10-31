@@ -347,7 +347,7 @@ class FitResult:
         self,
         *,
         components: bool | Sequence[str] | Mapping[str, str] = False,
-        background: bool = True,
+        background: str | Sequence[str] | None = None,
         residuals: Literal["sigma", "ratio"] = "sigma",
         y_type: YType = "countrate_density",
         x_unit: str | u.Unit = "keV",
@@ -364,11 +364,12 @@ class FitResult:
         your own.
 
         Parameters:
-            components: The parts of the model drawn apart: ``True`` for every additive
-                component, or their names (``"<model>.<component>"``, or the name of a
+            components: The parts of the model drawn apart: ``True`` for every source
+                of a contribution, or their names (``"<model>.<component>"``, or the name of a
                 source), as a list or as a mapping to their legend labels. Each figure
                 draws the names that reach its observation.
-            background: Draw the backgrounds, summed.
+            background: The names of the sources that make the background: drawn
+                summed, and left out of ``components=True``.
             residuals: ``"sigma"`` or ``"ratio"`` (data over model).
             y_type: ``"counts"``, ``"countrate"``, ``"countrate_density"``,
                 ``"photon_flux"`` or ``"photon_flux_density"``.

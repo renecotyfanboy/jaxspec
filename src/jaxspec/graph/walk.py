@@ -123,8 +123,6 @@ def resolve(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
                 nodes.insert(0, transfers[key])
             nodes.insert(0, node)
             spaces[node, label] = needed = space
-        if not isinstance(spaces[path[0], label], EnergyGrid):
-            raise TypeError(f"{path[0].name} is not integrated on an energy grid ({label}).")
         resolved.add_edges_from((u, v, label) for u, v in pairwise(nodes))
     for param, node, argument in graph.edges(keys=True):
         if isinstance(param, ParamNode):
@@ -138,9 +136,10 @@ def plan(graph: nx.MultiDiGraph) -> str:
     evaluated on, and the reprojections on its way."""
     resolved = resolve(graph)
     spaces, lines = resolved.graph["spaces"], []
+    outputs = [node.space for node in resolved if isinstance(node, DataNode)]
     for label in labels(resolved):
         path = path_of(resolved, label)
-        steps = [f"{path[0].name} on {describe(spaces[path[0], label])}"]
+        steps = [f"{path[0].name} on {describe(spaces[path[0], label], outputs)}"]
         steps += [
             f"reprojected onto {describe(node.target)} for {after.name}"
             for node, after in pairwise(path)
@@ -194,6 +193,9 @@ def evaluate(
 
     `values` gives parameters by name; the others take the value of their `Param`.
     `arrays`, from `arrays(graph)`, gives the nodes their arrays (in compiled code).
+
+    Without `components`, contributions that go on through the same linear nodes to the
+    same output are summed where they meet: the nodes after compute once for all of them.
     """
     graph = resolve(graph)
     spaces = graph.graph["spaces"]
@@ -201,6 +203,7 @@ def evaluate(
     order = list(nx.topological_sort(graph))
     given = {} if arrays is None else dict(zip(order, arrays))
     written = labels(graph)  # outputs list their contributions in this order
+    paths = {} if components else {label: path_of(graph, label) for label in written}
     inbox = {node: {} for node in graph}  # what reaches each node, {label: value}
     outputs = {}
     for node in order:
@@ -214,6 +217,8 @@ def evaluate(
         incoming = inbox[node]
         if node.source:  # a source starts one contribution per path
             incoming = {label: None for *_, label in graph.out_edges(node, keys=True)}
+        elif node.linear and not components:
+            incoming = _summed(incoming, node, paths)
         on = {label: spaces.get((node, label), node.space) for label in incoming}
         live = _with_arrays(node, given[node]) if node in given and node.traced else node
         result = live.apply(incoming, on, **params)
@@ -221,5 +226,20 @@ def evaluate(
             parts = {label: result[label] for label in written if label in result}
             outputs[node.name] = parts if components else sum(parts.values())
         for _, successor, label in graph.out_edges(node, keys=True):
-            inbox[successor][label] = result[label]
+            if label in result:  # not summed into another
+                inbox[successor][label] = result[label]
     return outputs
+
+
+def _summed(values: dict, node: Node, paths: Mapping[str, list[Node]]) -> dict:
+    """`values`, with the contributions whose path from `node` to their output is the
+    same, and made of linear nodes, summed under the first of their labels."""
+    summed, first = {}, {}
+    for label, value in values.items():
+        rest = paths[label][paths[label].index(node) :]
+        key = tuple(rest) if all(part.linear for part in rest) else label
+        if key in first:
+            summed[first[key]] = summed[first[key]] + value
+        else:
+            first[key], summed[label] = label, value
+    return summed

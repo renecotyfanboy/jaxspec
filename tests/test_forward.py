@@ -94,10 +94,13 @@ def products(fn, *args):
 
 def test_a_source_and_its_background_share_one_product(pn, with_background):
     # The same response and grouping, single numbers for the exposures and the ratio: the
-    # three contributions go through one fused matrix, at once.
-    shapes = products(lambda v: with_background.forward(v), VALUES)
+    # three contributions go through one fused matrix, at once. The two of PN are summed
+    # before it.
+    def shapes(components):
+        return products(lambda v: with_background.forward(v, components=components), VALUES)
 
-    assert shapes == [(3, len(pn.groups))]
+    assert shapes(True) == [(len(pn.groups), 3)]
+    assert shapes(False) == [(len(pn.groups), 2)]
 
 
 def test_each_contribution_has_its_entry(with_background):
@@ -121,7 +124,8 @@ def test_the_fused_graph_computes_the_same(with_background):
 def test_a_model_on_a_finer_grid_is_reprojected_onto_the_response(pn):
     grid = pn.response.grid
     fine = EnergyGrid.from_edges(np.geomspace(grid.e_low[0], grid.e_high[-1], 4001), name="fine")
-    model = Model().add_path(source(), Node(name="fine", space=fine), *pn.response, pn)
+    fine_node = Node(name="fine", space=fine)
+    model = Model().add_path(source(), fine_node, *pn.response, pn.exposure, pn.grouping, pn)
     values = {k: v for k, v in VALUES.items() if k.startswith("src")}
 
     assert model.plan() == (

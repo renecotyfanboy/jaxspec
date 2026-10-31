@@ -4,7 +4,7 @@ the graph, and the response that holds them in the order a path goes through the
 from __future__ import annotations
 
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -23,7 +23,7 @@ class ARF(DiagonalNode):
         name: The name of the node.
     """
 
-    def __init__(self, grid: EnergyGrid, area, name: str = "arf"):
+    def __init__(self, grid: EnergyGrid, area: np.ndarray, name: str = "arf"):
         super().__init__(name, area, space=grid)
 
     @property
@@ -63,7 +63,9 @@ class RMF(MatrixNode):
         name: The name of the node.
     """
 
-    def __init__(self, grid: EnergyGrid, channels: Channels, redistribution, name: str = "rmf"):
+    def __init__(
+        self, grid: EnergyGrid, channels: Channels, redistribution: Any, name: str = "rmf"
+    ):
         super().__init__(name, redistribution, space=grid, output_space=channels)
 
     @property
@@ -111,7 +113,8 @@ class RMF(MatrixNode):
 
 class Response(NamedTuple):
     """The response of an instrument: its effective area, if any, and its redistribution
-    matrix, in the order a path goes through them: ``model.add_path(src, *response, obs)``."""
+    matrix, in the order a path goes through them:
+    ``model.add_path(src, *response, obs.exposure, obs.grouping, obs)``."""
 
     arf: ARF | None
     rmf: RMF
@@ -120,6 +123,12 @@ class Response(NamedTuple):
     def grid(self) -> EnergyGrid:
         """The energy bins of the response."""
         return self.rmf.grid
+
+    def _repr_mimebundle_(self, include=None, exclude=None):
+        # In a notebook, the area and the matrix are drawn under their fields.
+        import treescope
+
+        return {"text/html": treescope.render_to_html(self), "text/plain": repr(self)}
 
 
 def as_response(response) -> Response:

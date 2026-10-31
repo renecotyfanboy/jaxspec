@@ -39,21 +39,14 @@ spectral_model = (
 ).named("src")
 ```
 
-Which will produce the following model:
+A spectral model is the set of its paths: each additive component, then what applies to
+it. This one has two, the power law then the absorption, and the black body then the
+absorption, which goes through a single node of `Tbabs`:
 
-```mermaid
-flowchart LR
-    n0("Tbabs (1)")
-    n1{"×"}
-    n2("Powerlaw (1)")
-    n3{"+"}
-    n4("Blackbodyrad (1)")
-    n0 --> n1
-    n2 --> n3
-    n3 --> n1
-    n4 --> n3
-    out("Output")
-    n1 --> out
+```python
+>>> {branch: [node.name for node in path] for branch, path in spectral_model.paths.items()}
+{'powerlaw_1': ['src.powerlaw_1', 'src.tbabs_1'],
+ 'blackbodyrad_1': ['src.blackbodyrad_1', 'src.tbabs_1']}
 ```
 
 ## Load your data
@@ -92,31 +85,67 @@ model.add(obs, spectral_model) # (1)!
 result = MCMCFitter(model).fit(num_chains=16, num_warmup=1000, num_samples=5000) # (2)!
 ```
 
-1.  The same as `#!python model.add_path(spectral_model, obs.response, obs.exposure, obs)`.
+1.  The same as
+    `#!python model.add_path(spectral_model, *obs.response, obs.exposure, obs.grouping, obs)`:
+    the paths of the model, then the response, the exposure and the grouping of the
+    observation, then the observation.
 2.  1000 warmup steps and 1000 samples are a good starting point for most of the cases. We put 5000 to have smoother plots here.
 
 The model is a graph, which JupyterLab draws when `model` is displayed
-(`model.to_mermaid()` gives its mermaid code):
+(`model.to_mermaid()` gives its mermaid code, `model.draw()` draws it with graphviz). Each
+contribution, one per additive component, has its colour: both share the response, whose
+matrices multiply them at once. `model.plan()` tells the grid each source is evaluated
+on, here the 2067 energy bins of the response.
 
 ```mermaid
+%%{init: {"flowchart": {"curve": "linear"}}}%%
 flowchart LR
-    subgraph n0 ["src"]
-        n0_0("Tbabs (1)")
-        n0_1{"×"}
-        n0_2("Powerlaw (1)")
-        n0_3{"+"}
-        n0_4("Blackbodyrad (1)")
-        n0_0 --> n0_1
-        n0_2 --> n0_3
-        n0_3 --> n0_1
-        n0_4 --> n0_3
-    end
-    n1[["PN_response"]]
-    n2[/"PN_exposure"/]
-    n3[("PN")]
-    n0_1 --> n1
+    n0("src.powerlaw_1")
+    n1{{"src.tbabs_1"}}
+    n2("PN_arf<br/><small>2067 bins</small>")
+    n3("PN_rmf<br/><small>2067 bins → 4096 channels</small>")
+    n4[/"PN_exposure"/]
+    n5("PN_grouping<br/><small>4096 channels → 102 groups</small>")
+    n6[("PN<br/><small>102 groups</small>")]
+    n7("src.blackbodyrad_1")
+    n0 -->|"on 2067 bins"| n1
+    n1 --> n2
     n1 --> n2
     n2 --> n3
+    n2 --> n3
+    n3 --> n4
+    n3 --> n4
+    n4 --> n5
+    n4 --> n5
+    n5 --> n6
+    n5 --> n6
+    n7 -->|"on 2067 bins"| n1
+    linkStyle 0 stroke:#1f77b4,stroke-width:2px
+    linkStyle 1 stroke:#1f77b4,stroke-width:2px
+    linkStyle 2 stroke:#ff7f0e,stroke-width:2px
+    linkStyle 3 stroke:#1f77b4,stroke-width:2px
+    linkStyle 4 stroke:#ff7f0e,stroke-width:2px
+    linkStyle 5 stroke:#1f77b4,stroke-width:2px
+    linkStyle 6 stroke:#ff7f0e,stroke-width:2px
+    linkStyle 7 stroke:#1f77b4,stroke-width:2px
+    linkStyle 8 stroke:#ff7f0e,stroke-width:2px
+    linkStyle 9 stroke:#1f77b4,stroke-width:2px
+    linkStyle 10 stroke:#ff7f0e,stroke-width:2px
+    linkStyle 11 stroke:#ff7f0e,stroke-width:2px
+    classDef SourceNode fill:#dbe8f7,stroke:#7f8c9d
+    class n0,n7 SourceNode
+    classDef FactorNode fill:#fbe3d0,stroke:#7f8c9d
+    class n1 FactorNode
+    classDef ARF fill:#e2f0d9,stroke:#7f8c9d
+    class n2 ARF
+    classDef RMF fill:#e6e1f5,stroke:#7f8c9d
+    class n3 RMF
+    classDef DiagonalNode fill:#e2f0d9,stroke:#7f8c9d
+    class n4 DiagonalNode
+    classDef MatrixNode fill:#e6e1f5,stroke:#7f8c9d
+    class n5 MatrixNode
+    classDef Observation fill:#fff2c2,stroke:#7f8c9d
+    class n6 Observation
 ```
 
 ## Gather results

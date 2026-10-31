@@ -34,12 +34,13 @@
 
 ::: jaxspec.forward.response
     options:
+      members:
+        - ARF
+        - RMF
+        - Response
+        - load_response
       show_root_heading: false
       show_root_toc_entry: false
       heading_level: 3
 
-::: jaxspec.forward.grid
-    options:
-      show_root_heading: false
-      show_root_toc_entry: false
-      heading_level: 3
+Energy grids and channels are in [the graph engine](graph.md).
