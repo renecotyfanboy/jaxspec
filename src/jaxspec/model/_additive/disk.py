@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import flax.nnx as nnx
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 
 from jax.scipy.special import logsumexp
 
+from ...graph.param import Param, param
 from ..abc import AdditiveComponent
 
 DEFAULT_FLUX_BAND = (0.5, 10.0)
@@ -124,7 +125,7 @@ def _diskbb_log_shape(energy, tin):
 def _is_standard_exponent(p) -> bool:
     """Whether ``p`` is the standard exponent as a Python float, hence fixed at trace time.
 
-    The table carries no derivative in ``p``, so only a static exponent may use it;
+    The table carries no derivative in ``p``, so only a static exponent may use it.
     `Diskpbb` always passes an array.
     """
     return isinstance(p, float) and p == STANDARD_RADIAL_EXPONENT
@@ -137,14 +138,7 @@ def _disk_log_shape(energy, tin, p):
     """
     if _is_standard_exponent(p):
         return _diskbb_log_shape(energy, tin)
-    return _disk_quad_log_shape(energy, tin, jnp.asarray(p))
-
-
-def _disk_photon_flux(energy, tin, p):
-    """Disk photon-flux density at unit XSPEC normalization."""
-    log_shape, positive = _disk_log_shape(energy, tin, p)
-    flux = 2.78e-3 * (STANDARD_RADIAL_EXPONENT / p) * tin**2 * jnp.exp(log_shape)
-    return jnp.where(positive, flux, 0.0)
+    return _disk_quad_log_shape(energy, tin, p)
 
 
 def _disk_log_band_shape(tin, p, e_min, e_max):
@@ -157,13 +151,6 @@ def _disk_log_band_shape(tin, p, e_min, e_max):
         p = jnp.asarray(p)[..., None]
     log_shape, _ = _disk_log_shape(energy, tin[..., None], p)
     return logsumexp(log_weight + log_shape, axis=-1)
-
-
-def _disk_band_photon_flux(tin, p, e_min, e_max):
-    """Disk photon flux at unit XSPEC normalization over ``[e_min, e_max]``."""
-    tin = jnp.asarray(tin)
-    prefactor = 2.78e-3 * (STANDARD_RADIAL_EXPONENT / p) * tin**2
-    return prefactor * jnp.exp(_disk_log_band_shape(tin, p, e_min, e_max))
 
 
 def _normalized_disk_continuum(energy, tin, p, norm, flux_band):
@@ -215,34 +202,24 @@ class Diskbb(AdditiveComponent):
           ``flux_band``
 
     !!! abstract "Constructor arguments"
-        * ``flux_band``: normalization band in keV; defaults to 0.5--10 keV
+        * ``flux_band``: normalization band in keV, 0.5--10 keV by default
     """
 
-    """Energy band, in keV, over which ``norm`` is the photon flux."""
-    _flux_band: tuple[float, float]
+    Tin: Param = param(1.0)
+    norm: Param = param(1e-4)
+    #: Energy band, in keV, over which ``norm`` is the photon flux.
+    flux_band: tuple[float, float] = eqx.field(
+        static=True, default=DEFAULT_FLUX_BAND, converter=_validate_flux_band
+    )
 
-    def __init__(self, flux_band: tuple[float, float] = DEFAULT_FLUX_BAND):
-        self._flux_band = _validate_flux_band(flux_band)
-        self.Tin = nnx.Param(1.0)
-        self.norm = nnx.Param(1e-4)
-
-    def continuum(self, energy):
+    def continuum(self, energy, *, Tin, norm):
         return _normalized_disk_continuum(
-            energy,
-            jnp.asarray(self.Tin),
-            STANDARD_RADIAL_EXPONENT,
-            jnp.asarray(self.norm),
-            self._flux_band,
+            energy, Tin, STANDARD_RADIAL_EXPONENT, norm, self.flux_band
         )
 
-    def derived_quantities(self):
+    def derived_quantities(self, *, Tin, norm, **_):
         return {
-            "norm_xspec": _xspec_normalization(
-                jnp.asarray(self.Tin),
-                STANDARD_RADIAL_EXPONENT,
-                jnp.asarray(self.norm),
-                self._flux_band,
-            )
+            "norm_xspec": _xspec_normalization(Tin, STANDARD_RADIAL_EXPONENT, norm, self.flux_band)
         }
 
 
@@ -264,33 +241,20 @@ class Diskpbb(AdditiveComponent):
           ``flux_band``
 
     !!! abstract "Constructor arguments"
-        * ``flux_band``: normalization band in keV; defaults to 0.5--10 keV
+        * ``flux_band``: normalization band in keV, 0.5--10 keV by default
     """
 
-    """Energy band, in keV, over which ``norm`` is the photon flux."""
-    _flux_band: tuple[float, float]
+    Tin: Param = param(1.0)
+    p: Param = param(STANDARD_RADIAL_EXPONENT)
+    norm: Param = param(1e-4)
+    #: Energy band, in keV, over which ``norm`` is the photon flux.
+    flux_band: tuple[float, float] = eqx.field(
+        static=True, default=DEFAULT_FLUX_BAND, converter=_validate_flux_band
+    )
 
-    def __init__(self, flux_band: tuple[float, float] = DEFAULT_FLUX_BAND):
-        self._flux_band = _validate_flux_band(flux_band)
-        self.Tin = nnx.Param(1.0)
-        self.p = nnx.Param(STANDARD_RADIAL_EXPONENT)
-        self.norm = nnx.Param(1e-4)
+    def continuum(self, energy, *, Tin, p, norm):
+        # jnp.asarray(p) keeps the quadrature kernel, even for a fixed p = 0.75.
+        return _normalized_disk_continuum(energy, Tin, jnp.asarray(p), norm, self.flux_band)
 
-    def continuum(self, energy):
-        return _normalized_disk_continuum(
-            energy,
-            jnp.asarray(self.Tin),
-            jnp.asarray(self.p),
-            jnp.asarray(self.norm),
-            self._flux_band,
-        )
-
-    def derived_quantities(self):
-        return {
-            "norm_xspec": _xspec_normalization(
-                jnp.asarray(self.Tin),
-                jnp.asarray(self.p),
-                jnp.asarray(self.norm),
-                self._flux_band,
-            )
-        }
+    def derived_quantities(self, *, Tin, p, norm, **_):
+        return {"norm_xspec": _xspec_normalization(Tin, jnp.asarray(p), norm, self.flux_band)}

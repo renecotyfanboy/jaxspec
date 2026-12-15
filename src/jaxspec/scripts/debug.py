@@ -9,7 +9,9 @@ _PACKAGES = (
     "jax",
     "jaxlib",
     "numpyro",
-    "flax",
+    "equinox",
+    "treescope",
+    "networkx",
     "numpy",
     "scipy",
     "astropy",
@@ -25,7 +27,7 @@ def _version(package: str) -> str:
 
 
 def _backend() -> str:
-    """Report the JAX backend, the usual culprit behind platform-specific bugs."""
+    """Report the JAX backend, which is the usual cause of platform-specific bugs."""
     try:
         import jax
 

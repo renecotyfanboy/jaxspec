@@ -1,94 +1,121 @@
-"""Happy-path construction of :class:`BayesianModel` and prior-predictive checks.
+"""Construction of forward models, the shapes and densities of their sites, prior draws
+and prior-predictive checks."""
 
-Error-path / validation tests live in ``test_prior_validation.py``; private
-prior-resolution helpers are unit-tested in ``test_prior_resolution.py``.
-"""
-
-import matplotlib.pyplot as plt
+import jax
+import numpy as np
 import numpyro.distributions as dist
 import pytest
 
-from helpers import (
-    data_prior_marker,
-    list_of_obsconf,
-    prior_shared_pars,
-    single_obsconf,
-    sparsify_marker,
-    spectral_model,
-)
+from conftest import CASES, build, joint_model
 
-from jaxspec.fit import BayesianModel, MCMCFitter
-from jaxspec.model.abc import SpectralModel
-from jaxspec.model.additive import Powerlaw
-from jaxspec.model.background import BackgroundWithError
+from jaxspec.forward import ARF, RMF, Model, Observation, Response, fakeit
+from jaxspec.graph import Channels, DiagonalNode, EnergyGrid, Param
+from jaxspec.model import Powerlaw
+from jaxspec.plot import prior_predictive_coverage
 
 
-@sparsify_marker
-@data_prior_marker
-def test_build_model(model, prior, obsconf, expectation, sparse):
-    """Try to build a model from the given combination of observation and priors"""
-    with expectation:
-        BayesianModel(model, prior, obsconf, sparsify_matrix=sparse)
+@CASES
+def test_build_model(observations, n_obs, priors):
+    model = build(observations, n_obs, priors)
+
+    assert len(model.parameter_names) == 5 + (n_obs - 1 if priors == "split" else 0)
+    draws = model.prior_samples(num_samples=4)
+    values = {name: draws[name][0] for name in model.parameter_names}
+    assert np.isfinite(model.log_posterior_prob(values))
+    assert set(model.forward(values)) == {obs.name for obs in observations[:n_obs]}
 
 
-def test_build_model_from_bare_component():
-    """A single ModelComponent is auto-wrapped via SpectralModel.from_component."""
-    model = Powerlaw()  # bare component, not a SpectralModel
-    prior = {
-        "spectrum.powerlaw_1.alpha": dist.Uniform(0, 5),
-        "spectrum.powerlaw_1.norm": dist.LogUniform(1e-5, 1e-2),
-    }
-    bm = BayesianModel(model, prior, single_obsconf)
-    assert isinstance(bm.spectral_model, SpectralModel)
-    # Leaves nest under the conventional component name → prior keys resolve.
-    bm.prior_samples(num_samples=1)
+N = 20  # channels of the toy response
 
 
-@pytest.mark.slow
-@sparsify_marker
-@data_prior_marker
-def test_mock_obs(model, prior, obsconf, expectation, sparse):
-    """Try to generate mock observations from the given combination of observation and priors"""
-    with expectation:
-        bayesian_model = BayesianModel(model, prior, obsconf, sparsify_matrix=sparse)
-        bayesian_model.mock_observations(bayesian_model.prior_samples())
+def toy():
+    """An observation of N channels through a toy response."""
+    grid = EnergyGrid.from_edges(np.geomspace(0.5, 10.0, 51))
+    channels = Channels(np.arange(N), grid.e_low[:: 50 // N][:N], grid.e_high[:: 50 // N][:N])
+    matrix = np.random.default_rng(0).random((N, 50))
+    response = Response(ARF(grid, np.full(50, 100.0)), RMF(grid, channels, matrix))
+    counts = np.random.default_rng(1).poisson(10.0, N)
+    return Observation(counts, channels, exposure=1e3, response=response, name="toy")
 
 
-def test_prior_samples_with_ragged_background_default_prior():
-    fitter = MCMCFitter(
-        spectral_model,
-        prior_shared_pars,
-        list_of_obsconf,
-        background_model=BackgroundWithError(),
+def tilted(obs, factor):
+    """A power law through ``obs``, with a factor per channel, ``factor`` (a Param)."""
+    tilt = DiagonalNode("tilt", factor, space=obs.channels)
+    return Model().add(obs, Powerlaw(alpha=dist.Uniform(0, 5), norm=1e-4).named("src"), tilt)
+
+
+def test_an_event_prior_samples_one_value_of_its_shape():
+    """A multivariate prior on a vector is one site of the vector's shape, whose density is
+    that of the same independent prior."""
+    obs = toy()
+    mvn = tilted(obs, Param(np.ones(N), dist.MultivariateNormal(np.ones(N), np.eye(N))))
+    normal = tilted(obs, Param(np.ones(N), dist.Normal(np.ones(N), 1.0)))
+    values = {"src.powerlaw_1.alpha": 2.0, "tilt.factor": np.linspace(0.5, 1.5, N)}
+
+    assert mvn.prior_samples(num_samples=2)["tilt.factor"].shape == (2, N)
+    np.testing.assert_allclose(
+        mvn.log_posterior_prob(values), normal.log_posterior_prob(values), rtol=1e-12
     )
-    prior_samples = fitter.prior_samples(num_samples=1)
 
-    for i, obsconf in enumerate(list_of_obsconf):
-        # Per-obs sites are registered under the literal "forward." prefix.
-        site_name = f"forward.background.data_{i}.countrate"
-        assert site_name in prior_samples
-        assert prior_samples[site_name].shape == (1, len(obsconf.folded_background))
+
+def test_a_free_vector_without_initial_value_has_the_shape_of_its_prior():
+    obs = toy()
+    model = tilted(obs, Param(None, dist.Gamma(np.full(N, 3.0), 1.0)))
+    draws = model.prior_samples(num_samples=3)
+    values = {name: draws[name] for name in model.parameter_names}
+
+    one = model.array_to_dict(model.dict_to_array({k: v[0] for k, v in values.items()}))
+    assert {k: v.shape for k, v in one.items()} == {"src.powerlaw_1.alpha": (), "tilt.factor": (N,)}
+    assert fakeit(model, values)[obs.name].shape == (3, N)
+
+
+def test_an_impossible_point_has_minus_infinite_densities():
+    """Infinite counts where some are observed: a NaN likelihood, which both routes turn
+    into -inf."""
+    obs = toy()
+    model = tilted(obs, Param(np.ones(N), dist.Gamma(np.full(N, 3.0), 1.0)))
+    values = {"src.powerlaw_1.alpha": 2.0, "tilt.factor": np.full(N, np.inf)}
+
+    assert model.log_likelihood(values) == -np.inf
+    assert model.log_likelihood(values, per_obs=True)[obs.name] == -np.inf
+    assert model.log_posterior_prob(values) == -np.inf
 
 
 @pytest.mark.slow
-def test_prior_predictive_coverage(obs_model_prior):
-    obsconfs, model, prior = obs_model_prior
-    BayesianModel(model, prior, obsconfs).prior_predictive_coverage()
+def test_prior_predictive_coverage(observations):
+    prior_predictive_coverage(joint_model(observations))
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "show_calls"),
-    [
-        pytest.param({"min_counts": 20}, 1, id="min-counts"),
-        pytest.param({"grouping": 4}, 1, id="grouping"),
-    ],
+    "kwargs", [{"min_counts": 100}, {"grouping": 4}], ids=["min-counts", "grouping"]
 )
-def test_prior_predictive_coverage_rebinning(monkeypatch, kwargs, show_calls):
-    calls = []
-    monkeypatch.setattr(plt, "show", lambda: calls.append("show"))
-
-    BayesianModel(spectral_model, prior_shared_pars, single_obsconf).prior_predictive_coverage(
-        num_samples=4, **kwargs
+def test_prior_predictive_coverage_rebinning(observations, kwargs):
+    (figure,) = prior_predictive_coverage(
+        joint_model(observations[:1]), key=jax.random.key(1), num_samples=4, **kwargs
     )
 
-    assert calls == ["show"] * show_calls
+    # The rank panel has one step per displayed bin.
+    observed = observations[0].grouped_counts
+    (rank,) = figure.axes[1].patches
+    assert len(rank.get_data().values) < len(observed)
+
+
+def test_set_parameters_sets_all_or_nothing(observations):
+    model = joint_model(observations[:1])
+    name = next(iter(model.parameters))
+    edits = model.parameters[name].edits
+    with pytest.raises(KeyError, match="no parameter"):
+        model.set_parameters({name: 0.123, "no.such.parameter": 1.0})
+    assert model.parameters[name].edits == edits
+
+
+def test_observations_of_one_name_in_a_lot_have_a_figure_each(observations):
+    obs = observations[0]
+    twins = [  # both named "obs", the default
+        Observation(obs.counts, obs.channels, exposure=time, response=obs.response)
+        for time in (1.0, 2.0)
+    ]
+    source = Powerlaw(alpha=1.5, norm=dist.LogUniform(1e-5, 1e-3))
+    model = Model()
+    model.add(model.lot(twins, name="twins"), source)
+    assert len(prior_predictive_coverage(model, num_samples=5)) == 2

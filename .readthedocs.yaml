@@ -1,6 +1,7 @@
 # .readthedocs.yaml
 # Read the Docs configuration file
-# See https://docs.readthedocs.io/en/stable/config-file/v2.html for details
+# See https://docs.readthedocs.io/en/stable/config-file/v2.html for details,
+# and https://docs.readthedocs.com/platform/stable/intro/zensical.html for Zensical
 
 # Required
 version: 2
@@ -11,12 +12,19 @@ build:
   tools:
     python: "3.12"
   jobs:
-    post_create_environment:
-      # Install uv
-      - pip install uv
-    post_install:
-      # Install jaxspec runtime deps plus the docs dependency group
-      - uv pip install --group docs -r pyproject.toml
-
-mkdocs:
-  configuration: mkdocs.yml
+    # Without a `sphinx` or `mkdocs` key, Read the Docs creates no environment and installs
+    # nothing by itself: these commands run with the Python above.
+    install:
+      # The docs dependency group. The build reads the sources of jaxspec without
+      # importing them: its runtime dependencies are not needed.
+      - pip install --upgrade pip
+      - pip install --group docs
+    build:
+      html:
+        # Nothing but the site is made here. The notebooks are run beforehand, and the
+        # pages scripts/render_notebooks.py writes from them are committed with them.
+        - zensical build
+    post_build:
+      # Copy the built site into the directory Read the Docs publishes
+      - mkdir -p $READTHEDOCS_OUTPUT/html/
+      - cp --recursive site/* $READTHEDOCS_OUTPUT/html/

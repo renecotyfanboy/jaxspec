@@ -1,23 +1,19 @@
 import pandas as pd
 
 from astropy.io import ascii
-from mendeleev.fetch import fetch_table
 
 from .online_storage import table_manager
 
 abundance_table: pd.DataFrame = ascii.read(table_manager.fetch("abundances.dat")).to_pandas()
-element_data: pd.DataFrame = fetch_table("elements")[0:30][
-    ["symbol", "atomic_number", "atomic_radius", "atomic_weight"]
-].rename(columns={"symbol": "Element"})
 
 abundance_table: pd.DataFrame
 """
 Dataframe containing various abundances that can be used in `jaxspec`. It is adapted from
-[XSPEC's abundance table](https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/node116.html). The following table are available:
+[XSPEC's abundance table](https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/node116.html). The following tables are available:
 
 | Name   | Reference                                                                                      | Note                         |
 | :----: | :--------------------------------------------------------------------------------------------- | :--------------------------- |
-| `angr` | [Anders & Gevresse (1989)](https://ui.adsabs.harvard.edu/abs/1989GeCoA..53..197A/abstract)     | Photospheric, using Table 2. |
+| `angr` | [Anders & Grevesse (1989)](https://ui.adsabs.harvard.edu/abs/1989GeCoA..53..197A/abstract)     | Photospheric, using Table 2. |
 | `aspl` | [Asplund et al. (2009)](https://ui.adsabs.harvard.edu/abs/2009ARA%26A..47..481A/abstract)      | Photospheric, using Table 1. |
 | `feld` | [Feldman (1992)](https://ui.adsabs.harvard.edu/abs/1992PhyS...46..202F/abstract)               |
 | `aneb` | [Anders & Ebihara (1982)](https://ui.adsabs.harvard.edu/abs/1982GeCoA..46.2363A/abstract)      |
@@ -28,7 +24,7 @@ Dataframe containing various abundances that can be used in `jaxspec`. It is ada
 | `lgps` | [Lodders, Palme & Gail (2009)](https://ui.adsabs.harvard.edu/abs/2009LanB...4B..712L/abstract) | Proto-solar, using Table 10. |
 
 
-The table is a `pandas.Dataframe` object, and can be accessed as such. For example, to get the abundance of iron in the `aspl` table, one can do:
+The table is a `pandas.DataFrame` object, and can be accessed as such. For example, to get the abundance of iron in the `aspl` table, one can do:
 
 ```python
 from jaxspec.util.abundance import abundance_table
@@ -70,44 +66,4 @@ The full table is displayed below:
 | Ni | 1.78e-06 | 1.66e-06 | 1.78e-06 | 1.81e-06 | 1.78e-06 | 1.12e-06 | 1.66e-06 | 1.7e-06 | 1.89e-06 |
 | Cu | 1.62e-08 | 1.55e-08 | 1.62e-08 | 1.89e-08 | 1.62e-08 | 0.0 | 1.82e-08 | 1.62e-08 | 2.09e-08 |
 | Zn | 3.98e-08 | 3.63e-08 | 3.98e-08 | 4.63e-08 | 3.98e-08 | 0.0 | 4.27e-08 | 4.17e-08 | 5.02e-08 |
-"""
-
-element_data: pd.DataFrame
-"""
-Dataframe containing various properties of the 30 first elements. It is adapted from
-[`mendeleev`](https://mendeleev.readthedocs.io/en/stable/). The full table is displayed below:
-
-| Element   |   atomic_number |   atomic_radius |   atomic_weight |
-|:----------|----------------:|----------------:|----------------:|
-| H         |               1 |              25 |         1.008   |
-| He        |               2 |             120 |         4.0026  |
-| Li        |               3 |             145 |         6.94    |
-| Be        |               4 |             105 |         9.01218 |
-| B         |               5 |              85 |        10.81    |
-| C         |               6 |              70 |        12.011   |
-| N         |               7 |              65 |        14.007   |
-| O         |               8 |              60 |        15.999   |
-| F         |               9 |              50 |        18.9984  |
-| Ne        |              10 |             160 |        20.1797  |
-| Na        |              11 |             180 |        22.9898  |
-| Mg        |              12 |             150 |        24.305   |
-| Al        |              13 |             125 |        26.9815  |
-| Si        |              14 |             110 |        28.085   |
-| P         |              15 |             100 |        30.9738  |
-| S         |              16 |             100 |        32.06    |
-| Cl        |              17 |             100 |        35.45    |
-| Ar        |              18 |              71 |        39.948   |
-| K         |              19 |             220 |        39.0983  |
-| Ca        |              20 |             180 |        40.078   |
-| Sc        |              21 |             160 |        44.9559  |
-| Ti        |              22 |             140 |        47.867   |
-| V         |              23 |             135 |        50.9415  |
-| Cr        |              24 |             140 |        51.9961  |
-| Mn        |              25 |             140 |        54.938   |
-| Fe        |              26 |             140 |        55.845   |
-| Co        |              27 |             135 |        58.9332  |
-| Ni        |              28 |             135 |        58.6934  |
-| Cu        |              29 |             135 |        63.546   |
-| Zn        |              30 |             135 |        65.38    |
-
 """

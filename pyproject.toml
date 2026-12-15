@@ -1,39 +1,30 @@
 [project]
 name = "jaxspec"
-version = "0.4.1"
+version = "0.5.0"
 description = "jaxspec is a bayesian spectral fitting library for X-ray astronomy."
 authors = [{ name = "sdupourque", email = "sdupourque@irap.omp.eu" }]
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.12,<3.15"
 readme = "README.md"
 license = "MIT"
 dependencies = [
-    # jaxspec reaches into flax nnx internals (nnx.split/clone bucket semantics,
-    # numpyro_mutable holders, the ForwardModel._aux container that exists solely to
-    # dodge a tracer leak). Those are not public API, so both flax and numpyro carry a
-    # tight upper bound: a minor release of either can break every installed jaxspec
-    # retroactively. Widen only after running the full suite, `tests/test_inference.py`
-    # included — the fast subset does not exercise the numpyro trace path.
-    "flax>=0.12.4,<0.13",
-    "numpyro>=0.21,<0.22",
+    # numpyro keeps an upper bound: the fitters rely on `infer.util.log_density` /
+    # `log_likelihood` taking the model arguments, on `AutoGuide.sample_posterior`, and
+    # on the private `NestedSampler._results` for the evidence. Widen only after running
+    # the full suite, `tests/test_inference.py` included — the fast subset does not
+    # exercise every fitter.
+    "numpyro>=0.21,<0.23",
     "jax>=0.5.0,<0.10",
-    "numpy<2.5",
+    "numpy<2.6",
     "pandas>=2.2.0,<3",
     "astropy>=6.0.0,<8",
     "networkx~=3.1",
+    "equinox>=0.13.8",
+    "treescope>=0.1.10",
     "matplotlib>=3.8.0,<4",
-    "arviz>=0.17.1,<0.24.0",
+    "arviz>=1.0,<2",
     "chainconsumer>=1.1.2,<2",
-    "cmasher>=1.6.3,<2",
-    "sparse>=0.18",
-    # Upper bound inherited from an automated bump that was reverted once (#214, #237);
-    # the reason was never recorded. scipy is used for sparse assembly in
-    # `data/obsconf.py` and `gammaln` in `analysis/results.py`, so test those before
-    # widening.
-    "scipy<1.16",
-    "mendeleev>=0.15,<1.2",
+    "scipy<1.19",
     "pooch>=1.8.2,<2",
-    "interpax>=0.3.5,<0.4",
-    "seaborn>=0.13.2",
 ]
 
 [project.urls]
@@ -45,30 +36,28 @@ jaxspec-debug-info = "jaxspec.scripts.debug:debug_info"
 
 [dependency-groups]
 docs = [
-    "mkdocs>=1.6.1,<2",
-    "mkdocs-material>=9.4.6,<10",
-    "mkdocstrings[python]>=0.24,<1.1",
-    "mkdocs-jupyter>=0.25.0,<0.26",
+    "zensical>=0.1.1,<0.2",
+    # 1.0.4 fails with pymdown-extensions 13, which Zensical accepts
+    "mkdocstrings[python]>=1.0.8,<1.1",
 ]
 test = [
-    "chex>=0.1.83,<0.2",
-    "mktestdocs>=0.2.1,<0.3",
-    "coverage>=7.3.2,<8",
     "pytest-cov>=4.1,<8.0",
-    "flake8>=7.0.0,<8",
     "pytest>=8.0.0,<9",
-    "testbook>=0.4.2,<0.5",
+    # tests/test_docs.py runs the notebooks of the documentation
+    "nbclient>=0.10",
+    "ipykernel>=6.29",
     "jaxns>=2.6.9",
+    "optax>=0.2.2",
 ]
 dev = [
     "pre-commit>=3.5,<5.0",
-    "ruff>=0.2.1,<0.16.0",
+    # The version CI and pre-commit run: another one reformats files that CI accepts.
+    "ruff==0.8.4",
     "jupyterlab>=4.0.7,<5",
     "notebook>=7.0.6,<8",
     "ipywidgets>=8.1.1,<9",
-    "jaxns>=2.6.9",
-    "pytest>=8.4.2",
-    "complexipy>=5.5.0",
+    # docs/examples/external_samplers.ipynb, run by `pytest tests/test_docs.py --notebooks`
+    "zeus-mcmc>=2.5",
 ]
 
 [tool.uv]
@@ -81,8 +70,6 @@ default-groups = [
 [tool.pytest.ini_options]
 markers = [
     "slow: marks tests as slow, typically involving MCMC inference or external tools (deselect with '-m \"not slow\"')",
-    "fast: marks tests as fast, suitable for quick iteration",
-    "xspec: marks tests that compare against a live PyXSPEC/HEASOFT install (run with 'bash scripts/run_xspec_tests.sh')",
 ]
 
 [build-system]
@@ -98,8 +85,6 @@ exclude = ["*.npz"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
-extend-exclude = ["versioneer.py", "_version.py"]
 
 [tool.ruff.lint]
 select = ["D", "E", "F", "I", "UP", "W", "RUF"]

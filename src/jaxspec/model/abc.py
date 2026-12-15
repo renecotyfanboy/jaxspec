@@ -1,391 +1,296 @@
+"""The base classes of spectral components: additive components, multiplicative components
+and operators.
+
+A component declares its parameters as fields with `param`. The methods it defines receive
+the values of these parameters as keyword arguments. Components are combined with ``+``,
+``*`` and ``@`` to build a [`SpectralModel`][jaxspec.model.spectral.SpectralModel].
+"""
+
 from __future__ import annotations
 
-import operator
-
-from abc import ABC
-from uuid import uuid4
+from collections.abc import Mapping
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
 import jax.scipy as jsp
-import networkx as nx
 
-from flax import nnx
+from jax.typing import ArrayLike
 
-from ._graph_util import compose, export_to_mermaid, validate_graph
-from ._mixin import Composable, HasDerivedQuantities, HideUnderscore
+from ..graph.param import Param, Parametrised, check_known, param
+from ..graph.space import EnergyBins
 
-
-class SpectralModel(HideUnderscore, Composable, nnx.Module):
-    _graph: nx.DiGraph
-
-    def __init__(self, graph: nx.DiGraph):
-        graph = graph.copy()
-        validate_graph(graph)
-        used = set()
-        for node, data in graph.nodes(data=True):
-            if "component" in data["type"]:
-                component = data.pop("component", None)
-                if (
-                    not isinstance(component, ModelComponent)
-                    or data["type"] != f"{component.type}_component"
-                ):
-                    raise ValueError(f"Component {data['name']!r} does not match its graph kind.")
-                if id(component) in used:
-                    raise ValueError(
-                        f"The same {type(component).__name__} instance is used twice in this "
-                        "model; create a new component for each use."
-                    )
-                used.add(id(component))
-                setattr(self, data["name"], component)
-        # NNX tracks numerical state through the named modules, never through a
-        # second reference hidden in a static NetworkX graph.
-        self._graph = nx.freeze(graph)
-
-    def compose(self, other, operation=None):
-        """Combine two spectral models with an addition or multiplication node."""
-
-        if not isinstance(other, SpectralModel):
-            raise TypeError("Model arithmetic requires spectral components or models.")
-        graphs = []
-        for model in (self, other):
-            graph = model._graph.copy()
-            for _, node in graph.nodes(data=True):
-                if "component" in node["type"]:
-                    node["component"] = getattr(model, node["name"])
-            graphs.append(graph)
-        return SpectralModel(compose(*graphs, operation=operation))
-
-    @classmethod
-    def from_component(cls, component):
-        """Wrap an emission or factor component, retaining its public parameter names."""
-        if not isinstance(component, ModelComponent):
-            raise TypeError("Expected a spectral ModelComponent.")
-        node_id = str(uuid4())
-        _graph = nx.DiGraph()
-
-        node_properties = {
-            "type": f"{component.type}_component",
-            "name": f"{component.__class__.__name__}_1".lower(),
-            "component": component,
-        }
-
-        _graph.add_node(node_id, **node_properties)
-        _graph.add_node("out", type="out")
-        _graph.add_edge(node_id, "out")
-
-        return cls(_graph)
-
-    @property
-    def graph(self) -> nx.DiGraph:
-        """Copy of the model's expression graph; editing it does not change the model."""
-        return self._graph.copy()
-
-    @property
-    def parameters(self) -> dict:
-        """Current parameter values keyed by path, e.g. ``powerlaw_1.norm``."""
-        return {
-            ".".join(map(str, path)): variable.get_value()
-            for path, variable in nnx.to_flat_state(nnx.state(self, nnx.Param))
-        }
-
-    @property
-    def root_nodes(self) -> list[str]:
-        return [
-            node_id
-            for node_id, in_degree in self._graph.in_degree(self._graph.nodes)
-            if in_degree == 0 and ("additive" in self._graph.nodes[node_id].get("type"))
-        ]
-
-    def _evaluate_branches(self, e_low=None, e_high=None, *, energy_flux=False, n_points=2):
-        """Evaluate the ordered tree into one value per additive branch.
-
-        With no grid, only branch names are inspected; component code is not run.
-        """
-        inspect_only = e_low is None
-        results = {}
-        for node_id in nx.topological_sort(self._graph):
-            node = self._graph.nodes[node_id]
-            node_type = node["type"]
-            children = sorted(
-                self._graph.predecessors(node_id),
-                key=lambda child: self._graph.edges[child, node_id].get("position", 0),
-            )
-            if node_type == "out":
-                _, _, branches = results[children[0]]
-                return {"*".join(key): value for key, value in branches.items()}
-            if node_type.endswith("_component"):
-                name = node["name"]
-                component = getattr(self, name)
-                kind = node_type.removesuffix("_component")
-                if inspect_only:
-                    value = None
-                elif kind == "multiplicative":
-                    value = component._factor(e_low, e_high, n_points=n_points)
-                elif energy_flux:
-                    value = component._energy_flux(e_low, e_high, n_points=n_points)
-                else:
-                    value = component._photon_flux(e_low, e_high, n_points=n_points)
-                results[node_id] = kind, name, {(name,): value}
-                continue
-            left_kind, left_expr, left = results[children[0]]
-            right_kind, right_expr, right = results[children[1]]
-            kind = "additive" if "additive" in (left_kind, right_kind) else "multiplicative"
-            if node_type == "add_operation":
-                expression = f"({left_expr}+{right_expr})"
-                if kind == "additive":
-                    branches = {**left, **right}
-                else:
-                    value = None if inspect_only else sum(left.values()) + sum(right.values())
-                    branches = {(expression,): value}
-            else:
-                expression = f"({left_expr}*{right_expr})"
-                branches = {}
-                for left_key, left_value in left.items():
-                    for right_key, right_value in right.items():
-                        if left_kind == "additive":
-                            key = (*sorted((*left_key[:-1], *right_key)), left_key[-1])
-                        elif right_kind == "additive":
-                            key = (*sorted((*left_key, *right_key[:-1])), right_key[-1])
-                        else:
-                            key = tuple(sorted((*left_key, *right_key)))
-                        branches[key] = None if inspect_only else left_value * right_value
-            results[node_id] = kind, expression, branches
-
-    @property
-    def branches(self) -> list[str]:
-        """Name of each additive branch, e.g. ``tbabs_1*powerlaw_1``."""
-        return list(self._evaluate_branches())
-
-    def flux_func(self, e_low, e_high, energy_flux=False, n_points=2, return_branches=False):
-        """Integrated photon flux, or energy flux with ``energy_flux=True``, on keV bins."""
-        if not self.root_nodes:
-            raise ValueError(
-                "This model has no additive component at its output, so it produces no flux. "
-                "Multiply dimensionless factors by an emitting component."
-            )
-        try:
-            n_points = operator.index(n_points)
-        except TypeError:
-            n_points = None
-        if n_points is None or n_points < 2:
-            raise ValueError("n_points must be an integer of at least two.")
-        # Convert eagerly: under a trace jnp.asarray would stage host grids as tracers, and
-        # components that size static work on the grid (APEC) need concrete values.
-        with jax.ensure_compile_time_eval():
-            e_low, e_high = jnp.asarray(e_low), jnp.asarray(e_high)
-        if e_low.shape != e_high.shape:
-            raise ValueError("Lower and upper energy bounds must have matching shapes.")
-        branches = self._evaluate_branches(
-            e_low, e_high, energy_flux=energy_flux, n_points=n_points
-        )
-        return branches if return_branches else sum(branches.values())
-
-    def to_mermaid(self, file: str | None = None):
-        """
-        This method returns the mermaid representation of the model.
-
-        Parameters:
-            file: The file to write the mermaid representation to.
-
-        Returns:
-            A string containing the mermaid representation of the model.
-        """
-        return export_to_mermaid(self._graph, file)
-
-    def _with_params(self, params: dict | None) -> SpectralModel:
-        """Return a copy of ``self`` with ``params`` applied as dotted-path
-        overrides. Returns ``self`` unchanged when ``params`` is ``None``.
-
-        A leading routing prefix (e.g. ``"spectrum."``) is dropped when its
-        first segment isn't a key in the param tree, and updates that still
-        don't route to a known leaf after stripping are silently skipped.
-        That lets callers pass unified prior dicts (e.g.
-        ``FitResult.input_parameters``) without filtering by prefix.
-        """
-        if params is None:
-            return self
-        graphdef, param_state, other = nnx.split(self, nnx.Param, ...)
-        pure = nnx.to_pure_dict(param_state)
-        for path, value in params.items():
-            parts = path.split(".")
-            if parts and parts[0] not in pure:
-                parts = parts[1:]
-                if not parts or parts[0] not in pure:
-                    continue
-            cursor = pure
-            for name in parts[:-1]:
-                cursor = cursor[name]
-            cursor[parts[-1]] = value
-        nnx.replace_by_pure_dict(param_state, pure)
-        return nnx.merge(graphdef, param_state, other)
-
-    def photon_flux(
-        self,
-        e_low,
-        e_high,
-        *,
-        params: dict | None = None,
-        n_points: int = 2,
-        split_branches: bool = False,
-    ):
-        r"""
-        Compute the expected counts between $E_\min$ and $E_\max$ by integrating the model.
-
-        $$ \Phi_{\text{photon}}\left(E_\min, ~E_\max\right) =
-        \int _{E_\min}^{E_\max}\text{d}E ~ \mathcal{M}\left( E \right)
-        \quad \left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$$
-
-        Parameters:
-            params: The parameters of the model.
-            e_low: The lower bound of the energy bins.
-            e_high: The upper bound of the energy bins.
-            n_points: The number of points used to integrate the model in each bin.
-        """
-        return self._with_params(params).flux_func(
-            e_low, e_high, n_points=n_points, return_branches=split_branches
-        )
-
-    def energy_flux(self, e_low, e_high, *, params: dict | None = None, n_points: int = 2):
-        r"""
-        Compute the expected energy flux between $E_\min$ and $E_\max$ by integrating the model.
-
-        $$ \Phi_{\text{energy}}\left(E_\min, ~E_\max\right) =
-        \int _{E_\min}^{E_\max}\text{d}E ~ E ~ \mathcal{M}\left( E \right)
-        \quad \left[\frac{\text{keV}}{\text{cm}^2\text{s}}\right]$$
-
-        Parameters:
-            params: The parameters of the model.
-            e_low: The lower bound of the energy bins.
-            e_high: The upper bound of the energy bins.
-            n_points: The number of points used to integrate the model in each bin.
-        """
-        return self._with_params(params).flux_func(
-            e_low, e_high, n_points=n_points, energy_flux=True
-        )
-
-    def integrated_flux(
-        self,
-        e_min: float,
-        e_max: float,
-        *,
-        params: dict | None = None,
-        energy: bool = False,
-        n_points: int = 5,
-        n_grid: int = 1_000,
-    ):
-        r"""
-        Integrate the photon (default) or energy flux of the model over
-        $[E_\min, E_\max]$ and return the scalar result.
-
-        Supports batched parameters: every value in ``params`` may carry
-        arbitrary leading axes (e.g. ``(n_chains, n_draws, n_obs)``). The
-        result has the same leading shape.
-
-        Parameters:
-            e_min: Lower bound of the energy band.
-            e_max: Upper bound of the energy band.
-            params: Dotted-path parameter dict. If ``None``, uses whatever
-                state is currently on the module.
-            energy: If ``True``, integrate the energy flux (keV/cm²/s);
-                otherwise the photon flux (photons/cm²/s).
-            n_points: Quadrature points per energy bin.
-            n_grid: Number of grid points across $[E_\min, E_\max]$.
-        """
-        energy_grid = jnp.linspace(e_min, e_max, n_grid)
-        e_low = energy_grid[:-1]
-        e_high = energy_grid[1:]
-        flux_fn = self.energy_flux if energy else self.photon_flux
-
-        if params is None:
-            return flux_fn(e_low, e_high, n_points=n_points).sum(axis=-1)
-
-        flat_tree, pytree_def = jax.tree.flatten(params)
-
-        @jax.jit
-        @jnp.vectorize
-        def vectorized_flux(*pars):
-            parameters_pytree = jax.tree.unflatten(pytree_def, pars)
-            return flux_fn(e_low, e_high, params=parameters_pytree, n_points=n_points)
-
-        return vectorized_flux(*flat_tree).sum(axis=-1)
+if TYPE_CHECKING:
+    from ..graph.space import EnergyGrid
+    from .spectral import SpectralModel
 
 
-class ModelComponent(HideUnderscore, HasDerivedQuantities, nnx.Module, Composable, ABC):
+class ModelComponent(Parametrised):
     """
-    Abstract class for model components
+    Abstract class for model components.
+
+    A component declares its parameters as fields. The methods below receive the values of
+    these parameters as keyword arguments. Components are combined with ``+``, ``*`` and
+    ``@`` to build a [`SpectralModel`][jaxspec.model.spectral.SpectralModel].
     """
 
-    ...
+    def prepare(self, e_low, e_high) -> ModelComponent:
+        """Return a copy of the component that is ready to be evaluated on these bins.
+
+        The bins are concrete arrays. By default, the component returns itself. Some
+        components take static decisions from the energy grid: APEC, for instance, sizes its
+        line window. They take these decisions here, on the host, before any evaluation is
+        traced. The copy can only differ from the component in its static fields: it keeps
+        the arrays of the component.
+        """
+        return self
+
+    def derived_quantities(self, **values) -> dict[str, Any]:
+        """Return the quantities to publish in the posterior, as ``{name: value}``.
+
+        A name must not be empty and must not contain a dot. The values are computed from
+        the values of the parameters, which are given as keyword arguments.
+        """
+        return {}
+
+    def _rest_frame(self, bins: EnergyBins, values: Mapping):
+        """Return the bins in the rest frame of the source, the values that the methods of the
+        component receive (without the redshift), and 1 + z."""
+        if "redshift" not in values:
+            return bins, values, 1.0
+        values = dict(values)
+        stretch = 1.0 + values.pop("redshift")
+        rest = EnergyBins(bins.e_low * stretch, bins.e_high * stretch, bins.contiguous)
+        return rest, values, stretch
+
+    def named(self, name: str) -> SpectralModel:
+        """Return a spectral model made of this component alone, named ``name``."""
+        from .spectral import SpectralModel
+
+        return SpectralModel.from_component(self).named(name)
+
+    @property
+    def _model_name(self) -> str:
+        """The name of the component in a spectral model: its own name, or ``<class>_1``."""
+        return self.name or f"{type(self).__name__.lower()}_1"
+
+    def __add__(self, other):
+        from .spectral import SpectralModel
+
+        return SpectralModel.from_component(self) + other
+
+    def __mul__(self, other):
+        from .spectral import SpectralModel
+
+        return SpectralModel.from_component(self) * other
+
+    def __matmul__(self, other):
+        from .spectral import SpectralModel
+
+        return SpectralModel.from_component(self) @ other
 
 
 class AdditiveComponent(ModelComponent):
-    type = "additive"
+    """
+    Abstract class for additive components.
 
-    def continuum(self, energy):
+    A component defines its spectrum with one or more of three methods:
+    [`continuum`][jaxspec.model.abc.AdditiveComponent.continuum] gives the spectrum at
+    given energies,
+    [`integrated_continuum`][jaxspec.model.abc.AdditiveComponent.integrated_continuum]
+    its integral over each bin, and
+    [`cumulative_continuum`][jaxspec.model.abc.AdditiveComponent.cumulative_continuum] a
+    primitive of it. The flux in a bin is the integrated continuum (by default, the
+    difference of the primitive between the bin bounds) plus the continuum integrated
+    numerically. Each method receives the parameter values as keyword arguments.
+
+    Every additive component accepts a `redshift` $z$. When it is given, the methods of the
+    component describe the spectrum in the rest frame of the source, and the observed
+    spectrum is this spectrum evaluated at $E(1+z)$. This is the convention of the
+    redshifted models of XSPEC. An observed bin $[E_1, E_2]$ receives the photons emitted
+    between $E_1(1+z)$ and $E_2(1+z)$. Their flux is divided by $1+z$, because the photons
+    emitted during one second are received over $1+z$ seconds.
+    """
+
+    type = "additive"
+    redshift: Param | None = param(0.0, optional=True)
+
+    def continuum(self, energy: ArrayLike, **values):
         r"""
         Compute the continuum of the component.
+
+        It is integrated numerically over each bin, with `n_points` evaluations per bin.
 
         Parameters:
             energy: The energy at which to compute the continuum.
         """
         return jnp.zeros_like(energy)
 
-    def integrated_continuum(self, e_low, e_high):
+    def integrated_continuum(self, e_low: ArrayLike, e_high: ArrayLike, **values):
         r"""
         Compute the integrated continuum between $E_\min$ and $E_\max$.
+
+        By default, this is the difference of
+        [`cumulative_continuum`][jaxspec.model.abc.AdditiveComponent.cumulative_continuum]
+        between the two bounds, or zero if the component defines no primitive.
 
         Parameters:
             e_low: Lower bound of the energy bin.
             e_high: Upper bound of the energy bin.
         """
+        if _overrides(self, "cumulative_continuum"):
+            return EnergyBins(e_low, e_high).difference(
+                partial(self.cumulative_continuum, **values)
+            )
         return jnp.zeros_like((e_low + e_high) / 2)
 
-    def _photon_flux(self, e_low, e_high, n_points=2):
-        energy = jnp.linspace(e_low, e_high, n_points, axis=-1)
-        continuum = self.continuum(energy)
-        integrated_continuum = self.integrated_continuum(e_low, e_high)
+    def cumulative_continuum(self, energy: ArrayLike, **values):
+        r"""
+        Compute a primitive of the continuum: a function $F$ such that
+        $F(E_\max) - F(E_\min) = \int_{E_\min}^{E_\max} \mathcal{M}(E) \, \mathrm{d}E$.
 
-        return jsp.integrate.trapezoid(continuum, energy, axis=-1) + integrated_continuum
+        The model evaluates it once at each bin bound and takes the differences, which is
+        exact and cheaper than integrating the continuum. Any additive constant works:
+        choose one that keeps $F$ small where the flux is faint, since single precision
+        loses the difference of two large, close values.
 
-    def _energy_flux(self, e_low, e_high, n_points=2):
-        energy = jnp.linspace(e_low, e_high, n_points, axis=-1)
-        continuum = self.continuum(energy)
-        integrated_continuum = self.integrated_continuum(e_low, e_high)
+        Parameters:
+            energy: The energy at which to compute the primitive.
+        """
+        return jnp.zeros_like(energy)
 
-        return (
-            jsp.integrate.trapezoid(continuum * energy**2, jnp.log(energy), axis=-1)
-            + integrated_continuum * (e_high + e_low) / 2.0
-        )
+    def _photon_flux(self, bins: EnergyBins, values: Mapping, n_points: int = 2):
+        bins, values, stretch = self._rest_frame(bins, values)
+        if _overrides(self, "integrated_continuum"):
+            # The bounds as given: components may read them as concrete arrays.
+            flux = self.integrated_continuum(bins.e_low, bins.e_high, **values)
+        elif _overrides(self, "cumulative_continuum"):
+            flux = bins.difference(partial(self.cumulative_continuum, **values))
+        elif _overrides(self, "continuum"):
+            flux = 0.0  # the continuum alone defines the flux
+        else:
+            raise NotImplementedError(
+                f"{type(self).__name__} defines none of continuum, integrated_continuum or "
+                "cumulative_continuum, so it has no flux. An additive component must define "
+                "at least one of them."
+            )
 
-    def photon_flux(self, e_low, e_high, *, params: dict | None = None, n_points: int = 2):
-        return SpectralModel.from_component(self).photon_flux(
-            e_low, e_high, params=params, n_points=n_points
-        )
+        if _overrides(self, "continuum"):
+            continuum = jsp.integrate.trapezoid(
+                bins.sample(partial(self.continuum, **values), n_points),
+                bins.grid(n_points),
+                axis=-1,
+            )
+            flux = continuum + flux
 
-    def energy_flux(self, e_low, e_high, *, params: dict | None = None, n_points: int = 2):
-        return SpectralModel.from_component(self).energy_flux(
-            e_low, e_high, params=params, n_points=n_points
-        )
+        return flux / stretch
+
+    def photon_flux(
+        self, e_low: ArrayLike, e_high: ArrayLike, *, params: dict | None = None, n_points: int = 2
+    ):
+        """Compute the photon flux of the component alone in each bin ``[e_low, e_high]``.
+
+        Parameters:
+            e_low: Lower bounds of the bins. They can be traced.
+            e_high: Upper bounds of the bins. They can be traced.
+            params: Values of some parameters. They are named as in a model that contains
+                this component alone (``powerlaw_1.alpha``). The other parameters keep their
+                current value.
+            n_points: Number of evaluations of the continuum in each bin.
+        """
+        if n_points < 2:
+            raise ValueError(f"n_points must be at least 2, got {n_points}.")
+        # The values of the parameters: theirs, or those params gives under the names they
+        # have in a model of the component alone.
+        own = {f"{self._model_name}.{local}": local for local in self.parameters()}
+        params = params or {}
+        check_known(params, own, type(self).__name__)
+        values = {local: p.value for local, p in self.parameters().items()}
+        values |= {own[name]: value for name, value in params.items()}
+        # Prepared for these bins, unless they are traced.
+        traced = isinstance(e_low, jax.core.Tracer) or isinstance(e_high, jax.core.Tracer)
+        component = self if traced else self.prepare(e_low, e_high)
+        return jnp.asarray(component._photon_flux(EnergyBins(e_low, e_high), values, n_points))
+
+
+def _overrides(component: AdditiveComponent, name: str) -> bool:
+    """Whether the class of ``component`` redefines the ``AdditiveComponent`` method ``name``.
+
+    The base class defines ``continuum``, ``integrated_continuum`` and
+    ``cumulative_continuum`` as zeros, so a component can define any of them. The flux only
+    calls the methods that the component defines:
+
+    - a method left as zeros is never evaluated, so it adds nothing to the compiled code;
+    - ``integrated_continuum`` takes precedence over ``cumulative_continuum``, so a
+      component that defines both does not count its flux twice;
+    - a component that defines none of them raises an error instead of giving no flux.
+    """
+    return getattr(type(component), name) is not getattr(AdditiveComponent, name)
 
 
 class MultiplicativeComponent(ModelComponent):
-    type = "multiplicative"
+    """
+    Abstract class for multiplicative components.
 
-    def _factor(self, e_low, e_high, n_points=2):
-        energy = jnp.linspace(e_low, e_high, n_points, axis=-1)
-        factor = self.factor(energy)
-        bin_width = e_high - e_low
-        # Shift clipping can collapse a bin; avoid division by zero.
+    A component defines [`factor`][jaxspec.model.abc.MultiplicativeComponent.factor], which
+    gives the factor applied to the spectrum at given energies. The model averages this
+    factor over each bin. `factor` receives the parameter values as keyword arguments.
+
+    Every multiplicative component accepts a `redshift` $z$. When it is given, `factor`
+    describes the factor in the rest frame of the absorber, and the model evaluates it at
+    $E(1+z)$.
+    """
+
+    type = "multiplicative"
+    redshift: Param | None = param(0.0, optional=True)
+
+    def _factor(self, bins: EnergyBins, values: Mapping, n_points: int = 2):
+        bins, values, _ = self._rest_frame(bins, values)
+        energy = bins.grid(n_points)
+        factor = bins.sample(partial(self.factor, **values), n_points)
+        bin_width = bins.e_high - bins.e_low
+        # The mean over the bin, in energy: a constant factor is itself. A grid written by
+        # hand, EnergyGrid(e_low, e_high), may have bins of no width: their factor is 0.
         safe_width = jnp.where(bin_width > 0, bin_width, 1.0)
-        avg = jsp.integrate.trapezoid(factor * energy, jnp.log(energy), axis=-1) / safe_width
+        avg = jsp.integrate.trapezoid(factor, energy, axis=-1) / safe_width
         return jnp.where(bin_width > 0, avg, 0.0)
 
-    def factor(self, energy):
+    def factor(self, energy: ArrayLike, **values):
         """
-        Absorption factor applied for a given energy
+        The factor applied to the spectrum at the given energies.
 
         Parameters:
             energy: The energy at which to compute the factor.
         """
         return jnp.ones_like(energy)
+
+
+class OperatorComponent(ModelComponent):
+    """
+    Abstract class for operators.
+
+    An operator transforms the flux of the expression written on its right. It is applied
+    with ``@``, as in ``Vbroad() @ (a + b)``. For instance, ``Tbabs() * Vbroad() @ x``
+    broadens ``x`` and then absorbs it. ``Vbroad() * x`` and ``x @ Vbroad()`` are refused.
+
+    An operator defines two methods.
+    [`transform`][jaxspec.model.abc.OperatorComponent.transform] computes the flux in each
+    bin of a grid after the operator, from the flux in each bin of the same grid before it.
+    [`input_grid`][jaxspec.model.abc.OperatorComponent.input_grid] returns the grid on which
+    the input flux must be computed to get a correct result on a given grid. This grid is
+    wider when the operator moves flux across the bounds of the grid, and it is uniform in
+    ln E when the operator depends on a velocity.
+    """
+
+    type = "operator"
+
+    def input_grid(self, grid: EnergyGrid) -> EnergyGrid:
+        """Return the grid on which the input flux must be computed to get a correct result on
+        ``grid``."""
+        return grid
+
+    def transform(self, flux, grid: EnergyGrid, **values):
+        """Return the flux in each bin of ``grid`` after the operator, from the flux in each bin
+        before it."""
+        return flux

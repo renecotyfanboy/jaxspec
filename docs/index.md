@@ -1,8 +1,8 @@
 # Welcome to jaxspec's documentation!
 
-`jaxspec` is a pure Python library for statistical inference on X-ray spectra. It allows to simply build spectral model
-by combining components, and fit it to one or multiple observed spectra using Bayesian approaches. Since `jaxspec` is written using
-[`JAX`](https://github.com/google/jax#what-is-jax), all inference problems are just-in-time compiled and can be run on CPU or GPU.
+`jaxspec` is a pure Python library for statistical inference on X-ray spectra. A spectral model is built
+by combining components, and fitted to one or several observed spectra with Bayesian methods. Since `jaxspec` is written with
+[`JAX`](https://github.com/google/jax#what-is-jax), every inference problem is just-in-time compiled and runs on CPU or GPU.
 
 
 !!! warning

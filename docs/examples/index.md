@@ -9,7 +9,7 @@
     A quick overview of the general fitting workflow.
 
 
--   [__Load your data in `jaxspec`__](load_data.ipynb)
+-   [__Load your data in `jaxspec`__](load_data.md)
 
     ---
 
@@ -41,30 +41,30 @@
 
     Add an observed background in your spectral model.
 
--   [__Good practices for MCMC results__](work_with_arviz.ipynb)
+-   [__Good practices for MCMC results__](work_with_arviz.md)
 
     ---
 
     Use `arviz` to assess the quality of your fit
 
 
--   [__Interface with other frameworks__](external_samplers.ipynb)
+-   [__Interface with other frameworks__](external_samplers.md)
 
     ---
 
     Use `jaxspec` likelihood in other packages
 
--   [__Cross-calibration between instruments__](calibration.ipynb)
+-   [__Cross-calibration between instruments__](calibration.md)
 
     ---
 
-    Add extra gains and shifts to account for the miscalibrations
+    Add normalisation factors, tilts and energy shifts to account for miscalibrations
 
--   [__Flexible prior setting__](flexible_priors.md)
+-   [__Setting the parameters__](parameters.md)
 
     ---
 
-    Per-observation scoping, tied parameters, joint priors, and callable priors.
+    Priors, fixed values, shared parameters, and your own NumPyro model.
 
 -   [__Table models__](table_models.md)
 

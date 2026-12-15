@@ -1,50 +1,51 @@
 """Structural smoke test over the whole public ``FitResult`` surface.
 
-Why this exists: the suites that actually exercise the numpyro trace path
-(``test_inference.py`` + ``test_results.py``) take ~23 minutes, and
-``pytest -m "not slow"`` does **not** cover that path — a change can pass the fast suite
-and still break every fit. These tests run a ~8 s fit once per session and then assert on
-the *structure* of everything ``FitResult`` exposes: key sets, shapes, dimension names,
-column names. They deliberately assert nothing about float values, so they stay stable
-across samplers and platforms while still failing loudly on a refactor that drops a
-variable, renames a site, or changes an array's shape.
+Why this exists: the suites that fit for real (``test_inference.py`` +
+``test_results.py``) are slow, and without tiny fits a change could pass
+``pytest -m "not slow"`` and still break every fit. These tests run tiny fits once per
+session and then assert on the *structure* of everything ``FitResult`` exposes: key
+sets, shapes, dimension names, column names. They assert nothing about float values
+beyond identities, so they stay stable across samplers and platforms while still failing
+loudly on a refactor that drops a variable, renames a site, or changes an array's shape.
 """
 
+import astropy.units as u
 import numpy as np
+import numpyro.distributions as dist
 import pytest
+
+from conftest import _quick_fit, source_model
+from helpers import legend_texts
+
+from jaxspec.forward import Model
+from jaxspec.model.additive import Powerlaw
+from jaxspec.result._readers import Expected
 
 # (chain, draw) of the quick fixtures — see conftest._quick_fit.
 CHAIN_DRAW = (1, 20)
-N_OBS = 3
+OBSERVATIONS = {"PN", "MOS1", "MOS2"}
 
-SHARED_PARAMS = {
-    "spectrum.blackbodyrad_1.kT",
-    "spectrum.blackbodyrad_1.norm",
-    "spectrum.powerlaw_1.alpha",
-    "spectrum.powerlaw_1.norm",
-    "spectrum.tbabs_1.nh",
+SOURCE_PARAMS = {
+    "src.blackbodyrad_1.kT",
+    "src.blackbodyrad_1.norm",
+    "src.powerlaw_1.alpha",
+    "src.powerlaw_1.norm",
+    "src.tbabs_1.nh",
 }
 
 
 def test_parameter_names(quick_joint_result):
     """Only free parameters — no deterministic / observed sites."""
-    assert set(quick_joint_result.bayesian_fitter.parameter_names) == SHARED_PARAMS
+    assert set(quick_joint_result.model.parameter_names) == SOURCE_PARAMS
 
 
 def test_input_parameters_keys_and_shapes(quick_joint_result):
-    """Shared params carry a trailing observation axis."""
+    """One entry per parameter: no observation axis."""
     params = quick_joint_result.input_parameters
 
-    assert set(params) == SHARED_PARAMS
+    assert set(params) == SOURCE_PARAMS
     for name, value in params.items():
-        assert np.shape(value) == (*CHAIN_DRAW, N_OBS), name
-
-
-def test_spectrum_parameters_is_the_spectrum_subset(quick_joint_result):
-    spectrum = quick_joint_result.spectrum_parameters
-
-    assert set(spectrum) == SHARED_PARAMS
-    assert all(name.startswith("spectrum.") for name in spectrum)
+        assert np.shape(value) == CHAIN_DRAW, name
 
 
 def test_to_chain_columns(quick_joint_result):
@@ -52,57 +53,60 @@ def test_to_chain_columns(quick_joint_result):
     columns = set(quick_joint_result.to_chain("smoke").samples.columns)
 
     # chainconsumer adds its own weight column.
-    assert columns == {name.removeprefix("spectrum.") for name in SHARED_PARAMS} | {"weight"}
+    assert columns == SOURCE_PARAMS | {"weight"}
 
 
-def test_c_stat_variables(quick_joint_result):
-    variables = set(quick_joint_result.c_stat.data_vars)
+def test_statistic_of_each_observation(quick_joint_result):
+    """One value per draw for each observation, read by pointing at it; their sum."""
+    result = quick_joint_result
+    statistic = result.statistic
 
-    assert {"full", "observed.all"} <= variables
-    assert sum(name.startswith("observed.data_") for name in variables) == N_OBS
-
-
-def test_log_likelihood_variables(quick_joint_result):
-    """`log_likelihood` is an xr.Dataset carrying one term per obs plus the aggregates."""
-    log_likelihood = quick_joint_result.log_likelihood
-    variables = set(log_likelihood.data_vars)
-
-    assert {"full", "observed.all"} <= variables
-    assert sum(name.startswith("observed.data_") for name in variables) == N_OBS
-    assert np.all(np.isfinite(log_likelihood["full"].to_numpy()))
+    assert set(statistic.arrays) == set(OBSERVATIONS)
+    assert {statistic.of(obs).shape for obs in result.observations.values()} == {CHAIN_DRAW}
+    total = sum(statistic.of(obs) for obs in result.observations.values())
+    np.testing.assert_allclose(statistic.total(), total, rtol=1e-12)
 
 
-def test_converged_is_a_bool(quick_joint_result):
-    assert isinstance(quick_joint_result.converged, bool)
+def test_the_statistic_of_an_observation_with_errors_is_its_chi2(quick_gaussian_result):
+    """χ² for the observation with errors, C for the counts of PN: the total sums them."""
+    result = quick_gaussian_result
+    obs = result.observations["MOS1_gauss"]
+    expected = result.expected.of(obs)
+    chi2 = (((obs.grouped_counts - expected) / obs.grouped_errors) ** 2).sum(-1)
+
+    np.testing.assert_allclose(result.statistic.of(obs), chi2, rtol=1e-8)
+    total = result.statistic.of(result.observations["PN"]) + chi2
+    np.testing.assert_allclose(result.statistic.total(), total, rtol=1e-8)
 
 
-@pytest.mark.parametrize("kind", ["photon_flux", "energy_flux"])
-def test_flux_shapes(quick_joint_result, kind):
-    value = getattr(quick_joint_result, kind)(1.0, 5.0)
+def test_an_observation_with_errors_predicts_noisy_floats(quick_gaussian_result):
+    result = quick_gaussian_result
+    obs = result.observations["MOS1_gauss"]
+    predictive = result.predictive.of(obs)
 
-    assert np.shape(value) == (*CHAIN_DRAW, N_OBS)
-
-
-@pytest.mark.parametrize("kind", ["photon_flux", "energy_flux"])
-def test_flux_register_adds_a_posterior_variable(quick_result, kind):
-    """`register=True` writes a `derived.*` variable with named dimensions."""
-    getattr(quick_result, kind)(2.0, 6.0, register=True)
-
-    name = f"derived.{kind}_2.0_6.0"
-    posterior = quick_result.inference_data.posterior
-
-    assert name in posterior.data_vars
-    assert posterior[name].dims[:2] == ("chain", "draw")
+    assert predictive.shape == (*CHAIN_DRAW, len(obs.groups))
+    assert not np.all(predictive == np.round(predictive))
+    np.testing.assert_array_equal(result.observed.of(obs), obs.grouped_counts)
 
 
-def test_luminosity_shape(quick_joint_result):
-    value = quick_joint_result.luminosity(1.0, 5.0, redshift=0.01)
+def test_plot_ppc_of_an_observation_with_errors(quick_gaussian_result):
+    assert len(quick_gaussian_result.plot_ppc()) == 2
 
-    assert np.shape(value) == (*CHAIN_DRAW, N_OBS)
+
+def test_log_likelihood_of_each_group(quick_joint_result):
+    """One term per group of each observation, and their sum."""
+    result = quick_joint_result
+    log_likelihood = result.log_likelihood
+    pn = result.observations["PN"]
+
+    assert set(log_likelihood.arrays) == set(OBSERVATIONS)
+    assert log_likelihood.of(pn).shape == (*CHAIN_DRAW, len(pn.groups))
+    assert np.all(np.isfinite(log_likelihood.total()))
 
 
 # Chainconsumer summary statistics need more than this smoke fixture's 20 broad-prior
-# draws. Slow result tests cover rendering; ``test_to_chain_columns`` covers its input.
+# draws: test_results.py renders on hand-written draws; ``test_to_chain_columns`` covers its
+# input.
 
 
 @pytest.mark.parametrize("scale", ["linear", "semilogx", "semilogy", "loglog"])
@@ -112,7 +116,9 @@ def test_plot_ppc_scales(quick_result, scale):
     assert len(figures) == 1
 
 
-@pytest.mark.parametrize("y_type", ["counts", "countrate", "photon_flux", "photon_flux_density"])
+@pytest.mark.parametrize(
+    "y_type", ["counts", "countrate", "countrate_density", "photon_flux", "photon_flux_density"]
+)
 def test_plot_ppc_y_types(quick_result, y_type):
     assert len(quick_result.plot_ppc(y_type=y_type)) == 1
 
@@ -120,44 +126,120 @@ def test_plot_ppc_y_types(quick_result, y_type):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"plot_components": True},
-        {"plot_background": True},
+        {"components": True},
+        {"background": "src.powerlaw_1"},
+        {"residuals": "ratio"},
+        {"step": True},
         {"min_counts": 10},
         {"grouping": 10},
-        {"x_lims": (1.0, 8.0)},
         {"n_sigmas": 2},
         {"x_unit": "angstrom"},
+        {"x_unit": "Hz"},
+        {"x_unit": "nm"},
     ],
-    ids=["components", "background", "min_counts", "grouping", "x_lims", "n_sigmas", "x_unit"],
-)
+    ids=[
+        "components", "background", "ratio", "step", "min_counts", "grouping", "n_sigmas",
+        "angstrom", "Hz", "nm",
+    ],
+)  # fmt: skip
 def test_plot_ppc_options(quick_result, kwargs):
     """Every documented ``plot_ppc`` option remains wired."""
     assert len(quick_result.plot_ppc(**kwargs)) == 1
 
 
 def test_plot_ppc_joint_returns_one_figure_per_observation(quick_joint_result):
-    assert len(quick_joint_result.plot_ppc()) == N_OBS
+    assert len(quick_joint_result.plot_ppc()) == len(OBSERVATIONS)
 
 
-def test_shared_instrument_prior_reaches_the_chain(obs_model_prior):
-    """A shared instrument prior remains visible under its bare chain key."""
-    import numpyro.distributions as dist
+def test_plot_ppc_component_labels_of_a_single_source(quick_result):
+    """With one spectral model, a component is labelled by its additive component."""
+    (figure,) = quick_result.plot_ppc(components=True)
 
-    from jaxspec.fit import MCMCFitter
-    from jaxspec.model.instrument import ConstantGain, InstrumentModel
+    assert set(legend_texts(figure)) == {"Observed", "Model", "powerlaw_1", "blackbodyrad_1"}
 
-    obsconfs, model, prior = obs_model_prior
-    result = MCMCFitter(
-        model,
-        {**prior, "instrument.gain.factor": dist.Uniform(0.9, 1.1)},
-        obsconfs,
-        # List inputs are auto-named data_0, data_1, ...
-        instrument_model={
-            f"data_{i}": InstrumentModel(gain=ConstantGain()) for i in range(len(obsconfs))
-        },
-    ).fit(num_warmup=20, num_samples=20, num_chains=1, mcmc_kwargs={"progress_bar": False})
 
-    assert any("gain" in column for column in result.to_chain("smoke").samples.columns)
+def record_contributions(monkeypatch) -> list:
+    """The observations whose expected counts are evaluated, in call order."""
+    calls = []
+    original = Expected.of
+
+    def spy(self, target, components=False):
+        calls.append(target.name)
+        return original(self, target, components=components)
+
+    monkeypatch.setattr(Expected, "of", spy)
+    return calls
+
+
+def test_plot_ppc_draws_the_contributions_once(quick_bkg_result, monkeypatch):
+    """Once per figure with overlays, so that its components and background share a pass."""
+    calls = record_contributions(monkeypatch)
+    quick_bkg_result.plot_ppc(components=True, background="bkg")
+
+    assert sorted(calls) == ["MOS1", "MOS2", "PN", "PN_bkg"]
+
+
+def test_plot_ppc_draws_only_the_figures_with_an_overlay(quick_bkg_result, monkeypatch):
+    """Without components, only the figures the background reaches evaluate the model."""
+    calls = record_contributions(monkeypatch)
+    quick_bkg_result.plot_ppc(background="bkg")
+
+    assert calls == ["PN", "PN_bkg"]
+
+
+def test_expected_counts_of_each_path(quick_bkg_result):
+    """One entry per contribution into the observation, with leading axes of draws."""
+    result = quick_bkg_result
+    pn = result.observations["PN"]
+    expected = result.expected.of(pn, components=True)
+
+    assert set(expected) == {"PN/src/powerlaw_1", "PN/src/blackbodyrad_1", "PN/bkg/powerlaw_1"}
+    assert {value.shape for value in expected.values()} == {(*CHAIN_DRAW, len(pn.groups))}
+    np.testing.assert_allclose(result.expected.of(pn), sum(expected.values()), rtol=1e-12)
+
+
+def test_plot_ppc_without_overlay_draws_no_contribution(quick_result, monkeypatch):
+    """No background and no components: nothing beyond the posterior predictive."""
+    calls = []
+    monkeypatch.setattr(Expected, "of", lambda *args, **kwargs: calls.append(args))
+    quick_result.plot_ppc()
+
+    assert not calls
+
+
+# --- Backgrounds and instrument nodes -----------------------------------------
+
+
+def test_a_shared_calibration_is_one_chain_column(quick_bkg_result):
+    """A node on the paths of two observations has one parameter."""
+    columns = set(quick_bkg_result.to_chain("smoke").samples.columns)
+
+    assert "MOS_cal.factor" in columns
+    assert quick_bkg_result.input_parameters["MOS_cal.factor"].shape == CHAIN_DRAW
+
+
+def test_a_background_model_is_fitted_with_the_source(quick_bkg_result):
+    columns = set(quick_bkg_result.to_chain("smoke").samples.columns)
+
+    assert {"bkg.powerlaw_1.alpha", "bkg.powerlaw_1.norm"} <= columns
+
+
+def test_the_background_observation_is_a_likelihood_factor(quick_bkg_result):
+    """The background counts are fitted: one factor more than the source observations."""
+    assert set(quick_bkg_result.statistic.arrays) == {*OBSERVATIONS, "PN_bkg"}
+
+
+def test_plot_ppc_draws_each_name_where_it_reaches(quick_bkg_result):
+    """The source does not reach the background spectrum: its figure goes without it."""
+    figures = quick_bkg_result.plot_ppc(components={"src.powerlaw_1": "Power law"})
+    drawn = {
+        name: "Power law" in legend_texts(figure)
+        for name, figure in zip(quick_bkg_result.observations, figures)
+    }
+
+    assert drawn == {"PN": True, "MOS1": True, "MOS2": True, "PN_bkg": False}
+    with pytest.raises(ValueError, match="Did you mean 'src.powerlaw_1'"):
+        quick_bkg_result.plot_ppc(components=["src.powerlaw1"])
 
 
 # --- Component-published derived quantities ----------------------------------
@@ -165,30 +247,38 @@ def test_shared_instrument_prior_reaches_the_chain(obs_model_prior):
 
 def test_published_quantity_reaches_posterior_prior_and_chain(quick_disk_result):
     """A published quantity remains visible across every result surface."""
-    site = "derived.spectrum.diskbb_1.norm_xspec"
+    site = "derived.src.diskbb_1.norm_xspec"
     inference_data = quick_disk_result.inference_data
 
     assert site in inference_data.posterior.data_vars
     assert site in inference_data.prior.data_vars
     assert inference_data.posterior[site].dims[:2] == ("chain", "draw")
-    assert "diskbb_1.norm_xspec" in quick_disk_result.to_chain("smoke").samples.columns
+    assert site in quick_disk_result.to_chain("smoke").samples.columns
 
 
-def test_published_quantity_tracks_the_posterior_draws(quick_disk_result):
-    """Published values are finite and follow the parameters in each posterior draw."""
-    from jaxspec.model._additive.disk import STANDARD_RADIAL_EXPONENT, _disk_band_photon_flux
-
-    posterior = quick_disk_result.inference_data.posterior
-    published = posterior["derived.spectrum.diskbb_1.norm_xspec"].values
-    tin = posterior["spectrum.diskbb_1.Tin"].values
-    norm = posterior["spectrum.diskbb_1.norm"].values
-
-    assert np.all(np.isfinite(published))
-    band_flux = _disk_band_photon_flux(tin, STANDARD_RADIAL_EXPONENT, 0.5, 10.0)
-    assert np.allclose(published, norm / np.asarray(band_flux))
+# --- Shared parameters ------------------------------------------------------------
 
 
-def test_published_quantity_is_not_a_free_parameter(quick_disk_result):
-    parameter_names = quick_disk_result.bayesian_fitter.parameter_names
+def test_a_parameter_shared_across_models_reaches_the_fluxes(observations):
+    """The flux of a model follows a parameter it shares with another one."""
+    pn, mos1, _ = observations
+    src = source_model()
+    sky = Powerlaw(alpha=src.powerlaw_1.alpha, norm=dist.LogUniform(1e-5, 1e-2)).named("sky")
+    model = Model()
+    model.add(pn, src)
+    model.add(mos1, sky)
+    result = _quick_fit(model)
 
-    assert not any(name.startswith("derived.") for name in parameter_names)
+    params = result.input_parameters
+    assert "sky.powerlaw_1.alpha" not in params  # one parameter, named after its first use
+    assert len(result.plot_ppc(components=True)) == 2
+
+    flux = result.flux(1.0, 5.0, u.photon / u.cm**2 / u.s, model="sky")
+    edges = np.linspace(1.0, 5.0, 4 * 1_000 + 1)  # 1000 bins of 4 sub-bins
+    for draw in (0, 7):
+        values = {
+            "powerlaw_1.alpha": params["src.powerlaw_1.alpha"][0, draw],
+            "powerlaw_1.norm": params["sky.powerlaw_1.norm"][0, draw],
+        }
+        expected = sky.photon_flux(edges[:-1], edges[1:], params=values).sum()
+        np.testing.assert_allclose(flux[0, draw], expected, rtol=1e-10)

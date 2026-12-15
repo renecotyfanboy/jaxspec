@@ -1,112 +1,26 @@
-"""Shared building blocks for the jaxspec test suite.
+"""Shared building blocks for the jaxspec test suite: parametrize markers, helpers on
+nodes, compiled code and figures, post-fit smoke helpers and the curated multi-mission test
+data."""
 
-Constants, parametrize markers, and post-fit smoke helpers live here (rather
-than in ``conftest``) so test modules can import them explicitly. The module is
-kept import-time light: the only I/O is loading the bundled example
-observations once — the ``@pytest.mark.parametrize`` markers below need those
-objects at *collection* time, which rules out making them fixtures.
+import warnings
 
-``conftest`` runs the chex / x64 / numpyro device setup before this module is
-ever imported (pytest imports ``conftest`` first), so loading the example data
-here is safe.
-"""
-
-from contextlib import nullcontext as does_not_raise
+from contextlib import contextmanager
 from pathlib import Path
 
-import numpyro.distributions as dist
+import astropy.units as u
+import jax
+import jax.numpy as jnp
+import pooch
 import pytest
 import yaml
 
-from jaxspec.data.util import load_example_obsconf
-from jaxspec.model.additive import Blackbodyrad, Powerlaw
-from jaxspec.model.multiplicative import Tbabs
-
-# --- Spectral model + prior dicts --------------------------------------------
-
-spectral_model = Tbabs() * (Powerlaw() + Blackbodyrad())
-
-#: Every spectral parameter shared across all applicable observations.
-prior_shared_pars = {
-    "spectrum.powerlaw_1.alpha": dist.Uniform(0, 5),
-    "spectrum.powerlaw_1.norm": dist.LogUniform(1e-5, 1e-2),
-    "spectrum.blackbodyrad_1.kT": dist.Uniform(0, 5),
-    "spectrum.blackbodyrad_1.norm": dist.LogUniform(1e-2, 1e2),
-    "spectrum.tbabs_1.nh": dist.Uniform(0, 1),
-}
-
-#: As ``prior_shared_pars`` but with an independent per-obs powerlaw norm draw.
-prior_split_pars = {
-    "spectrum.powerlaw_1.alpha": dist.Uniform(0, 5),
-    "spectrum.powerlaw_1.norm[*]": dist.LogUniform(1e-5, 1e-2),
-    "spectrum.blackbodyrad_1.kT": dist.Uniform(0, 5),
-    "spectrum.blackbodyrad_1.norm": dist.LogUniform(1e-2, 1e2),
-    "spectrum.tbabs_1.nh": dist.Uniform(0, 1),
-}
-
-# --- Example observations (loaded once, shared everywhere) --------------------
-
-single_obsconf = load_example_obsconf("NGC7793_ULX4_PN")
-dict_of_obsconf = load_example_obsconf("NGC7793_ULX4_ALL")
-list_of_obsconf = list(dict_of_obsconf.values())
+from jaxspec.model._additive.disk import (
+    STANDARD_RADIAL_EXPONENT,
+    _disk_log_band_shape,
+    _disk_log_shape,
+)
 
 # --- Reusable parametrize markers --------------------------------------------
-
-sparsify_marker = pytest.mark.parametrize(
-    "sparse",
-    [
-        pytest.param(True, id="sparse matrix"),
-        pytest.param(False, id="dense matrix"),
-    ],
-)
-
-data_prior_marker = pytest.mark.parametrize(
-    "model, prior, obsconf, expectation",
-    [
-        pytest.param(
-            spectral_model,
-            prior_shared_pars,
-            single_obsconf,
-            does_not_raise(),
-            id="single observation-shared parameters",
-        ),
-        pytest.param(
-            spectral_model,
-            prior_split_pars,
-            single_obsconf,
-            does_not_raise(),
-            id="single observation-split parameters",
-        ),
-        pytest.param(
-            spectral_model,
-            prior_shared_pars,
-            list_of_obsconf,
-            does_not_raise(),
-            id="list of observation-shared parameters",
-        ),
-        pytest.param(
-            spectral_model,
-            prior_shared_pars,
-            dict_of_obsconf,
-            does_not_raise(),
-            id="dict of observation-shared parameters",
-        ),
-        pytest.param(
-            spectral_model,
-            prior_split_pars,
-            list_of_obsconf,
-            does_not_raise(),
-            id="list of observation-split parameters",
-        ),
-        pytest.param(
-            spectral_model,
-            prior_split_pars,
-            dict_of_obsconf,
-            does_not_raise(),
-            id="dict of observation-split parameters",
-        ),
-    ],
-)
 
 mcmc_marker = pytest.mark.parametrize(
     "sampler",
@@ -116,6 +30,62 @@ mcmc_marker = pytest.mark.parametrize(
         pytest.param("ess", id="ESS"),
     ],
 )
+
+# --- Nodes --------------------------------------------------------------------
+
+
+def through(node, x, **params):
+    """``x`` through ``node`` as a single contribution."""
+    return node.apply({"x": x}, {}, **params)["x"]
+
+
+# --- Compilation ----------------------------------------------------------------
+
+
+@contextmanager
+def no_captured_constants(limit: int = 1_000_000):
+    """Turn the warning about arrays of more than ``limit`` bytes embedded in a compiled
+    program into an error: compiled code must receive them as arguments."""
+    previous = jax.config.jax_captured_constants_warn_bytes
+    jax.config.update("jax_captured_constants_warn_bytes", limit)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="A large amount of constants")
+            yield
+    finally:
+        jax.config.update("jax_captured_constants_warn_bytes", previous)
+
+
+def products(fn, *args):
+    """The output shapes of the matrix products of ``fn``."""
+    jaxpr = jax.make_jaxpr(fn)(*args)
+    return [eqn.outvars[0].aval.shape for eqn in jaxpr.eqns if eqn.primitive.name == "dot_general"]
+
+
+# --- Figures --------------------------------------------------------------------
+
+
+def legend_texts(figure):
+    """The texts of the legend of the first axes of ``figure``."""
+    return [text.get_text() for text in figure.axes[0].get_legend().get_texts()]
+
+
+# --- Disk reference fluxes -----------------------------------------------------
+
+
+def disk_photon_flux(energy, tin, p):
+    """Disk photon-flux density at unit XSPEC normalization."""
+    log_shape, positive = _disk_log_shape(energy, tin, p)
+    flux = 2.78e-3 * (STANDARD_RADIAL_EXPONENT / p) * tin**2 * jnp.exp(log_shape)
+    return jnp.where(positive, flux, 0.0)
+
+
+def disk_band_photon_flux(tin, p, e_min, e_max):
+    """Disk photon flux at unit XSPEC normalization over ``[e_min, e_max]``."""
+    tin = jnp.asarray(tin)
+    prefactor = 2.78e-3 * (STANDARD_RADIAL_EXPONENT / p) * tin**2
+    return prefactor * jnp.exp(_disk_log_band_shape(tin, p, e_min, e_max))
+
 
 # --- Post-fit smoke helpers --------------------------------------------------
 
@@ -128,20 +98,19 @@ SHORT_MCMC_FIT = dict(
 )
 
 
-def assert_result_smoke(result, *, redshift=0.01, e_min=0.7, e_max=1.2):
+def assert_result_smoke(result, *, model=None, redshift=0.01, e_min=0.7, e_max=1.2):
     """Exercise the common post-fit API surface used across inference tests.
 
-    Computes/registers the standard fluxes, touches ``c_stat``, builds every
-    per-obs PPC branch, and serialises to a chain. Returns the chain so callers
-    can make additional assertions on its columns.
+    Computes/registers the standard fluxes of ``model`` (the only spectral model by
+    default), touches ``statistic``, evaluates the contributions to every observation for
+    the PPC overlays, and serialises to a chain. Returns the chain so callers can inspect
+    its columns.
     """
-    from jaxspec.analysis._ppc import folded_branches
-
-    result.photon_flux(e_min, e_max, register=True)
-    result.energy_flux(e_min, e_max, register=True)
-    result.luminosity(e_min, e_max, redshift=redshift, register=True)
-    result.c_stat
-    [folded_branches(result, obs_id) for obs_id in result.obsconfs.keys()]
+    result.flux(e_min, e_max, u.photon / u.cm**2 / u.s, register=True, model=model)
+    result.flux(e_min, e_max, register=True, model=model)
+    result.luminosity(e_min, e_max, redshift=redshift, register=True, model=model)
+    result.statistic.total()
+    [result.expected.of(obs) for obs in result.observations.values()]
     return result.to_chain("test")
 
 
@@ -151,7 +120,7 @@ _TESTS_DIR = Path(__file__).parent.resolve()
 data_directory = _TESTS_DIR / "data"
 
 with open(_TESTS_DIR / "data_files.yml") as _fh:
-    #: List of curated observations (name + ogip paths) used by test_instruments.
+    #: List of curated observations (name + ogip paths) used by test_curated_files.
     data_collection = yaml.safe_load(_fh)
 
 with open(_TESTS_DIR / "data_hash.yml") as _fh:
@@ -160,8 +129,6 @@ with open(_TESTS_DIR / "data_hash.yml") as _fh:
 
 def download_curated_data():
     """Fetch the HEACIT curated multi-mission test files via pooch (idempotent)."""
-    import pooch
-
     data_directory.mkdir(exist_ok=True)
     dataset = pooch.create(
         base_url="https://github.com/HEACIT/curated-test-data/raw/main/",
