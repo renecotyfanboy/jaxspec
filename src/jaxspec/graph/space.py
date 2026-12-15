@@ -1,19 +1,12 @@
-"""The spaces a graph works on: energy grids and detector channels.
-
-A model is integrated over bins ``[e_low, e_high]``. When the bins are contiguous
-(``e_high[i] == e_low[i + 1]``), neighbouring bins share a bound, so any function of
-energy only needs one evaluation per distinct point instead of one per bin side.
-`EnergyBins` builds these distinct points and arranges values back per bin. Any other
-grid (gaps, unsorted or overlapping bins, scalar or N-D bounds, traced bounds not
-declared contiguous) evaluates each bin on its own points.
-"""
+"""The spaces on which a graph works: energy grids and detector channels."""
 
 from __future__ import annotations
 
 import weakref
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -24,12 +17,8 @@ from numpy.typing import ArrayLike
 
 
 def is_contiguous(e_low, e_high) -> bool:
-    """Whether the bins are 1-D and share their inner bounds (``e_high[i] == e_low[i + 1]``).
-
-    Traced bounds return ``False``: contiguity is a static property, read from host
-    copies before any ``jnp`` operation (indexing a concrete array inside a trace would
-    turn it into a tracer).
-    """
+    """Whether the bins are 1-D and each bin starts where the previous one ends. The result is
+    always ``False`` for traced bounds, which cannot be compared."""
     if isinstance(e_low, jax.core.Tracer) or isinstance(e_high, jax.core.Tracer):
         return False
     lo, hi = np.asarray(e_low), np.asarray(e_high)
@@ -39,14 +28,12 @@ def is_contiguous(e_low, e_high) -> bool:
 
 
 class EnergyBins:
-    """Bounds of a set of energy bins, and the distinct points they are evaluated on.
+    """The energy bins of one evaluation, and the points at which a model is computed in
+    these bins.
 
-    ``e_low`` and ``e_high`` are kept exactly as given: components that take static
-    decisions from the grid (e.g. APEC sizing its line window) need the original
-    concrete arrays, not a traced slice of them.
-
-    An instance belongs to a single evaluation: it memoises the points it builds, so it
-    must never be cached across calls (the points may be tracers of a finished trace).
+    On contiguous bins, a bound shared by two bins is computed only once. The bounds are
+    kept exactly as they are given, because APEC needs them as concrete arrays. An instance
+    must never be kept across calls: the points that it remembers may be tracers.
 
     Parameters:
         e_low: Lower bounds of the bins.
@@ -68,7 +55,7 @@ class EnergyBins:
         """Distinct energies of the ``n_points``-per-bin sub-grids.
 
         On contiguous bins each upper bound is the next lower bound, which leaves
-        ``N (n_points - 1) + 1`` points; otherwise the ``(..., N, n_points)`` sub-grids.
+        ``N (n_points - 1) + 1`` points. Otherwise, the ``(..., N, n_points)`` sub-grids.
         """
         if n_points not in self._points:
             grid = self.grid(n_points)
@@ -103,17 +90,15 @@ class EnergyBins:
 
 
 class EnergyGrid:
-    """Energy bins, in keV.
+    """A grid of energy bins, in keV. The bounds of the bins are stored as NumPy arrays.
 
-    The bounds are host arrays, so that every decision taken from a grid (where a
-    reprojection goes, APEC's line window, the bins of a grid in ln E) reads concrete
-    values. A grid is one object: two grids compare by identity, and `same_bins` tells
-    whether their bins are the same.
+    Two grids are equal only when they are the same object. The `same_bins` method tells
+    whether two grids have the same bins.
 
     Parameters:
         e_low: Lower bounds of the bins.
         e_high: Upper bounds of the bins.
-        name: A name, for the drawings.
+        name: A name for the grid, used in the drawings.
     """
 
     def __init__(self, e_low: ArrayLike, e_high: ArrayLike, *, name: str | None = None):
@@ -126,30 +111,30 @@ class EnergyGrid:
 
     @classmethod
     def from_edges(cls, edges, *, name: str | None = None) -> EnergyGrid:
-        """Contiguous bins between successive ``edges``: real, finite, positive and
-        strictly increasing, also at the precision jax computes in (in single precision,
-        narrow bins can collapse)."""
+        """Build a grid of contiguous bins between successive ``edges``. The edges must be
+        finite, positive and strictly increasing. They must also remain finite and strictly
+        increasing in single precision, unless float64 is enabled."""
         edges = np.asarray(edges)
         if edges.dtype.kind not in "iuf":
-            raise ValueError("energy_grid values must be real numbers.")
+            raise ValueError("The edges must be real numbers.")
         edges = edges.astype(np.float64)
         if edges.ndim != 1:
-            raise ValueError(f"energy_grid must be 1-D, got shape {edges.shape}.")
+            raise ValueError(f"The edges must be 1-D, got shape {edges.shape}.")
         if edges.size < 2:
-            raise ValueError(f"energy_grid must have at least 2 points, got {edges.size}.")
+            raise ValueError(f"The edges must have at least 2 points, got {edges.size}.")
         if not bool(np.isfinite(edges).all()):
-            raise ValueError("energy_grid values must be finite.")
+            raise ValueError("The edges must be finite.")
         if not bool((edges[1:] > edges[:-1]).all()):
-            raise ValueError("energy_grid must be strictly increasing.")
+            raise ValueError("The edges must be strictly increasing.")
         if not bool((edges > 0).all()):
-            raise ValueError("energy_grid values must be strictly positive.")
+            raise ValueError("The edges must be strictly positive.")
         precision = jax.dtypes.canonicalize_dtype(np.float64)
         with np.errstate(over="ignore"):
             effective = edges.astype(precision)
         if not (np.isfinite(effective).all() and (effective[1:] > effective[:-1]).all()):
             raise ValueError(
-                f"energy_grid must stay finite and strictly increasing in {precision}: "
-                "widen its bins, or enable float64 (jax_enable_x64)."
+                f"The edges must stay finite and strictly increasing in {precision}: "
+                "widen the bins, or enable float64 (jax_enable_x64)."
             )
         return cls(edges[:-1], edges[1:], name=name)
 
@@ -161,7 +146,7 @@ class EnergyGrid:
         return f"EnergyGrid({name}{len(self)} bins, {self.e_low[0]:.4g}-{self.e_high[-1]:.4g} keV)"
 
     def bins(self) -> EnergyBins:
-        """The bins of one evaluation (never cache it: its points may be tracers)."""
+        """The bins of one evaluation. They must never be cached: their points may be tracers."""
         return EnergyBins(self.e_low, self.e_high, contiguous=self.contiguous)
 
     def same_bins(self, other) -> bool:
@@ -173,9 +158,9 @@ class EnergyGrid:
 
 
 class LogGrid(EnergyGrid):
-    """Bins uniform in ln E: edges exp(k step) keV, k from `first` to `first + n`. Two grids
-    of one step share their edges, so a reprojection from one to the other only picks
-    bins."""
+    """A grid of `n` bins that are uniform in ln E. The edges of the bins are
+    ``exp(k * step)`` keV, starting from ``k = first``. Two grids with the same step
+    therefore share their edges."""
 
     def __init__(self, step: float, first: int, n: int):
         edges = np.exp(step * np.arange(first, first + n + 1))
@@ -183,20 +168,29 @@ class LogGrid(EnergyGrid):
         self.step, self.first = step, first
 
 
+def twin(grids, grid: EnergyGrid) -> EnergyGrid | None:
+    """The first of `grids` that has the same bins as `grid`, or None when no grid has them."""
+    return next((known for known in grids if known.same_bins(grid)), None)
+
+
 class GridCache(weakref.WeakKeyDictionary):
-    """What a node computed for each grid it is given (a prepared component, an input
-    grid). It forgets a grid that is gone, and copies or pickles as empty: it is rebuilt
-    when the graph is resolved again."""
+    """A cache of the values that a node computed for each grid. The cache forgets a grid
+    when this grid is deleted. A copy or a pickle of the cache is empty, and the next
+    `resolve` fills it again."""
 
     def __reduce__(self):
         return type(self), ()
 
 
 def log_grid(grid: EnergyGrid, low: float, high: float, oversample: int = 1) -> LogGrid:
-    """The grid uniform in ln E on which to compute what an operator moving photons by
-    `low` to `high` in ln E brings onto `grid`: at the step of `grid` if it is uniform in
-    ln E, else at its smallest step in ln E over `oversample`; wider by how far photons
-    travel, plus a bin; of a length the FFT likes."""
+    """The grid, uniform in ln E, on which an operator works. The operator moves photons by
+    `low` to `high` in ln E, and its result is needed on `grid`.
+
+    The step of the returned grid is the step of `grid` when `grid` is a `LogGrid`.
+    Otherwise, it is the width in ln E of the narrowest bin of `grid`, divided by
+    `oversample`. The returned grid covers `grid` widened by `low` and `high`, plus one bin
+    on each side. Its number of bins is chosen so that the FFT is fast.
+    """
     if isinstance(grid, LogGrid):
         step = grid.step
     else:
@@ -206,9 +200,30 @@ def log_grid(grid: EnergyGrid, low: float, high: float, oversample: int = 1) -> 
     return LogGrid(step, first, scipy.fft.next_fast_len(last - first, real=True))
 
 
+def extended(grid: EnergyGrid, margin: float) -> EnergyGrid:
+    """Return `grid` extended by `margin` keV on both sides. The bins added on each side are
+    as wide as the end bin of `grid` on this side. On the low side, the extension stops at
+    1 eV."""
+    if not grid.contiguous:
+        raise ValueError("Only a contiguous grid can be prolonged.")
+    first, last = grid.e_high[0] - grid.e_low[0], grid.e_high[-1] - grid.e_low[-1]
+    above = int(np.floor((grid.e_low[0] - 1e-3) / first))  # bins that fit above 1 eV
+    n_low = max(0, min(int(np.ceil(margin / first)), above))
+    n_high = int(np.ceil(margin / last))
+    edges = np.concatenate(
+        [
+            grid.e_low[0] - first * np.arange(n_low, 0, -1),
+            grid.e_low,
+            grid.e_high[-1:],
+            grid.e_high[-1] + last * np.arange(1, n_high + 1),
+        ]
+    )
+    return EnergyGrid.from_edges(edges, name=f"+{margin:g} keV")
+
+
 def redistribute(integrated_spectrum, old_e_low, old_e_high, e_low, e_high):
-    """Integral-preserving rebinning of sorted source bins onto target bins; the gaps
-    between source bins hold no flux."""
+    """Rebin a spectrum from sorted source bins onto target bins, preserving its integral.
+    The gaps between the source bins contain no flux."""
     after = jnp.cumsum(integrated_spectrum)
     before = jnp.concatenate([jnp.zeros(1), after[:-1]])
     # The cumulated flux at both bounds of every bin: it stays flat across a gap.
@@ -219,14 +234,18 @@ def redistribute(integrated_spectrum, old_e_low, old_e_high, e_low, e_high):
 
 @dataclass(frozen=True, eq=False)
 class Channels:
-    """Detector channels (or groups of channels): their numbers and energy bounds.
+    """The channels of a detector, or groups of channels, with their numbers and their energy
+    bounds.
 
-    Two channel sets are the same space when their numbers and bounds are equal.
+    Two sets of channels are equal when they have the same numbers and the same bounds.
+    The `kind` attribute (``"channels"`` or ``"groups"``) is only used to name them in
+    messages and in drawings.
     """
 
     number: np.ndarray
     e_min: np.ndarray
     e_max: np.ndarray
+    kind: str = field(default="channels", kw_only=True)
 
     def __len__(self):
         return self.number.size
@@ -236,3 +255,21 @@ class Channels:
             np.array_equal(getattr(self, f), getattr(other, f))
             for f in ("number", "e_min", "e_max")
         )
+
+
+def describe(space: Any) -> str:
+    """A short description of a space, used in messages and drawings: ``"2067 bins"`` or
+    ``"88 groups"`` for instance. The description is empty for None."""
+    if isinstance(space, EnergyGrid):
+        return f"{len(space)} bins" + (f" ({space.name})" if space.name else "")
+    if isinstance(space, Channels):
+        return f"{len(space)} {space.kind}"
+    return ""
+
+
+def energy_grid(space: Any, owner: str) -> EnergyGrid:
+    """Return ``space`` when it is an energy grid, and raise a TypeError otherwise. An energy
+    grid is the only space that ``owner`` works on."""
+    if not isinstance(space, EnergyGrid):
+        raise TypeError(f"{owner} works on an energy grid, not on {describe(space) or space}.")
+    return space

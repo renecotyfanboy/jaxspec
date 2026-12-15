@@ -1,23 +1,27 @@
-"""The fusion of fixed linear nodes: a rewrite of the resolved graph that `evaluate` walks
-as it is."""
+"""The fusion of fixed linear nodes. `fuse` rewrites the resolved graph, and `evaluate` walks
+the rewritten graph as it is."""
 
 from __future__ import annotations
 
-from itertools import pairwise
+from itertools import chain, pairwise
 
 import networkx as nx
 import numpy as np
 import scipy.sparse
 
-from .node import DiagonalNode, MatrixNode, Node, ParamNode
-from .walk import labels, path_of, plugged, resolve
+from .node import DiagonalNode, MatrixNode, Node, Reprojection
+from .walk import feeds, paths, resolve
 
 
 def fused_node(run: list[Node]) -> Node:
-    """One node for a run of fixed linear nodes: their product, formed once on the host,
-    from the space of the first to that of the last. A run of one node is that node."""
+    """Return a single node that computes the product of a run of fixed linear nodes. A run
+    of one node gives this node itself, except for a matrix node without a dense matrix,
+    which is rebuilt with its dense matrix."""
     if len(run) == 1:
-        return run[0]
+        node = run[0]
+        if isinstance(node, MatrixNode) and node.matrix is None:
+            return MatrixNode(node.name, node.sparse, node.space, node.output_space)
+        return node
     name = "·".join(part.name for part in run)
     operators = [part.operator() for part in run]
     space = run[0].space
@@ -33,35 +37,103 @@ def fused_node(run: list[Node]) -> Node:
 
 
 def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
-    """The resolved graph with each run of fixed linear nodes along its paths, the
-    reprojections included, replaced by one node computing their product.
+    """Return the resolved graph in which each run of fixed linear nodes, reprojections
+    included, is replaced by a single node. This node is the product of the nodes of the
+    run, and the product is computed only once.
 
-    The factors that are a single number, fixed or free, commute: they are moved before
-    the run, where contributions scaled differently can still be summed. Runs of the same
-    content share their node, which multiplies all their contributions at once.
+    - A factor that is a single number commutes with the other nodes, so `fuse` moves it
+      before the run.
+    - Two runs with the same content share a single node.
+    - Some runs differ only by the vectors that they start with, for instance the ARFs of
+      several regions in front of one RMF. `fuse` keeps these vectors apart from the rest
+      of the run, and the runs share the rest.
+    - A run is cut where its product would cost more than its pieces.
     """
     resolved = resolve(graph)
+    runs = {label: _runs(path) for label, path in paths(resolved).items()}
+    followed = {}  # the starts of the runs each rest of a run follows, by its content
+    for part in chain.from_iterable(runs.values()):
+        if isinstance(part, list):
+            start, rest = _split(part)
+            if rest:
+                followed.setdefault(_key(rest), set()).add(_key(start))
+
     fused, shared = nx.MultiDiGraph(), {}
     fused.graph.update(resolved.graph)
-    for label in labels(resolved):
-        nodes, run, scalars = [], [], []
-        for node in path_of(resolved, label):
-            if node.scalar:  # commutes: moved before the run
-                scalars.append(node)
+
+    def node_of(run):
+        key = _key(run)
+        if key not in shared:
+            shared[key] = fused_node(run)
+        return shared[key]
+
+    for label, parts in runs.items():
+        nodes = []
+        for part in parts:
+            if not isinstance(part, list):
+                nodes.append(part)
                 continue
-            if node.operator() is not None and not plugged(resolved, node):
-                run.append(node)
-                continue
-            nodes += scalars
-            if run:
-                key = tuple(part.key() for part in run)
-                if key not in shared:
-                    shared[key] = fused_node(run)
-                nodes.append(shared[key])
-            nodes.append(node)
-            run, scalars = [], []
+            start, rest = _split(part)
+            if start and rest and len(followed[_key(rest)]) > 1:
+                pieces = [start, *_cut(rest)]
+            else:
+                pieces = _cut(part)
+            nodes += [node_of(piece) for piece in pieces]
         fused.add_edges_from((u, v, label) for u, v in pairwise(nodes))
-    for param, node, argument in resolved.edges(keys=True):
-        if isinstance(param, ParamNode) and node in fused:
+    for param, node, argument in feeds(resolved):
+        if node in fused:
             fused.add_edge(param, node, key=argument)
     return fused
+
+
+def _runs(path: list[Node]) -> list:
+    """The nodes of `path`, in which each run of fixed linear nodes is given as a list. The
+    factors that are a single number are moved before the run."""
+    nodes, run, scalars = [], [], []
+    for node in path:
+        if node.scalar:  # commutes: moved before the run
+            scalars.append(node)
+            continue
+        if node.operator() is not None:
+            run.append(node)
+            continue
+        nodes += scalars
+        if run:
+            nodes.append(run)
+        nodes.append(node)
+        run, scalars = [], []
+    return nodes
+
+
+def _split(run: list[Node]) -> tuple[list[Node], list[Node]]:
+    """Split a run into the vectors that it starts with (diagonals) and the rest of the run."""
+    count = next((i for i, part in enumerate(run) if np.ndim(part.operator()) != 1), len(run))
+    return run[:count], run[count:]
+
+
+def _cost(run: list[Node]) -> int:
+    """The number of multiplications per spectrum of the node that a run makes. A matrix is
+    counted as dense."""
+    if len(run) == 1 and isinstance(run[0], Reprojection):
+        return len(run[0].shares)
+    shapes = [np.shape(part.operator()) for part in run]
+    if all(len(shape) == 1 for shape in shapes):
+        return shapes[0][0]
+    return shapes[-1][0] * shapes[0][-1]
+
+
+def _cut(run: list[Node]) -> list[list[Node]]:
+    """Cut `run` into the consecutive pieces with the lowest total cost. Between two cuts of
+    the same cost, the one with the fewest pieces is chosen."""
+    best = [(0, [])]  # the cost and the pieces of each start of the run, run[:stop]
+    for stop in range(1, len(run) + 1):
+        options = (
+            (best[i][0] + _cost(run[i:stop]), best[i][1] + [run[i:stop]]) for i in range(stop)
+        )
+        best.append(min(options, key=lambda option: (option[0], len(option[1]))))
+    return best[-1][1]
+
+
+def _key(run: list[Node]) -> tuple:
+    """Runs of the same key compute the same thing."""
+    return tuple(part.key() for part in run)

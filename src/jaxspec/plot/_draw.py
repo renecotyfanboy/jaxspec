@@ -1,6 +1,6 @@
-"""What the plots draw with matplotlib: their colours, counts and models on the displayed
-bins of an observation, residuals, and the layout of the axes (labels, ticks, scales,
-legend, a spectrum above its residuals)."""
+"""The matplotlib drawing functions of the plots. They define the colours, draw counts and
+models on the displayed bins of an observation, draw residuals, and lay out the axes
+(labels, ticks, scales, legend, a spectrum above its residuals)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING
 import matplotlib.pyplot as plt
 import numpy as np
 
+from astropy.stats import poisson_conf_interval
 from matplotlib.axes import Axes
 from matplotlib.patches import StepPatch
 from matplotlib.ticker import FuncFormatter
-from scipy.stats import gamma, norm
+from scipy.stats import norm
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -49,6 +50,9 @@ BACKGROUND_COLOR = _LATTE["sapphire"]
 
 # The opacity of the credible bands, from the widest to the narrowest.
 _BAND_ALPHA = (0.15, 0.25)
+# How far down the parts of a spectrum take its axes, in decades: each under its own peak,
+# and all under the top of the spectrum.
+_PART_DECADES, _DECADES = 2, 4
 
 _RESIDUAL_LABELS = {"sigma": r"Residuals [$\sigma$]", "ratio": "Data / model"}
 _SCALE_TO_AXES: dict[str, tuple[str, str]] = {
@@ -64,13 +68,12 @@ _SCALE_TO_AXES: dict[str, tuple[str, str]] = {
 
 def _poisson_interval(counts) -> tuple[np.ndarray, np.ndarray]:
     """The central 1σ interval of a Poisson mean given observed counts (Garwood, 1936)."""
-    lower = np.where(counts > 0, gamma.ppf(norm.cdf(-1), counts), 0.0)
-    return lower, gamma.ppf(norm.cdf(1), counts + 1)
+    return tuple(poisson_conf_interval(counts, interval="frequentist-confidence"))
 
 
 def _stairs(ax: Axes, bins: _Bins, values, *, autoscale: bool = True, baseline=None, **kwargs):
-    """``values`` per displayed bin as stairs. Without ``autoscale``, the stairs do not
-    widen the limits of the axes (and need a color)."""
+    """Draw ``values`` per displayed bin as stairs. Without ``autoscale``, the stairs do not
+    widen the limits of the axes, and they need a colour."""
     values, edges, baseline = bins.gapped(values, baseline)
     if autoscale:
         return ax.stairs(values, edges, baseline=baseline, **kwargs)
@@ -80,7 +83,8 @@ def _stairs(ax: Axes, bins: _Bins, values, *, autoscale: bool = True, baseline=N
 
 
 def _errorbar(ax: Axes, bins: _Bins, y, lower, upper, **kwargs):
-    """Points at the geometric centre of the bins, spanning them, with ``[lower, upper]``."""
+    """Draw points at the geometric centre of the bins. The horizontal bars span the bins, and
+    the vertical bars span ``[lower, upper]``."""
     center = np.sqrt(bins.low * bins.high)
     style = {"elinewidth": 0.8}
     if "fmt" not in kwargs:
@@ -94,12 +98,18 @@ def _errorbar(ax: Axes, bins: _Bins, y, lower, upper, **kwargs):
     )
 
 
-def _draw_counts(ax: Axes, bins: _Bins, counts, *, step: bool, **kwargs):
+def _interval(counts, errors) -> tuple[np.ndarray, np.ndarray]:
+    """The 1σ interval of observed counts: the Poisson interval, or ``± errors`` when errors
+    are given."""
+    return _poisson_interval(counts) if errors is None else (counts - errors, counts + errors)
+
+
+def _draw_counts(ax: Axes, bins: _Bins, counts, *, errors=None, step: bool, **kwargs):
     counts = bins.counts(counts)
     y = counts / bins.denominator
     if step:
         return _stairs(ax, bins, y, **kwargs)
-    lower, upper = _poisson_interval(counts)
+    lower, upper = _interval(counts, bins.errors(errors))
     return _errorbar(ax, bins, y, lower / bins.denominator, upper / bins.denominator, **kwargs)
 
 
@@ -114,9 +124,10 @@ def _draw_model(
     center=np.mean,
     **kwargs,
 ):
-    """One spectrum as a line, or draws as their ``center`` and bands. The mean of
-    predicted counts stays smooth where their median would jump between whole numbers;
-    draws from a wide prior take the median, which their extremes do not drive."""
+    """Draw one spectrum as a line, or several draws as their ``center`` and bands. By default,
+    ``center`` is the mean: the mean of predicted counts stays smooth, whereas their median
+    would jump between whole numbers. For draws from a wide prior, the median is used
+    instead, because the extreme draws do not drive it."""
     y = bins.counts(counts) / bins.denominator
     if y.ndim == 1:
         return _stairs(ax, bins, y, autoscale=autoscale, label=label, **kwargs)
@@ -144,24 +155,41 @@ def _draw_model(
     return line
 
 
-def _is_whole(x) -> bool:
-    return bool(np.all(x == np.round(x)))
+def _widen(ax: Axes, line) -> None:
+    """Widen the limits of ``ax`` downwards to show ``line``. ``line`` is a part of the
+    spectrum that ``ax`` holds, drawn without autoscale. The limits go down to a hundredth
+    of the peak of this part, and no lower than four decades under the top of the spectrum.
+    As a result, a faint part is shown. A part that vanishes, such as the wings of a line,
+    does not flatten the spectrum. A part that is too faint to be shown leaves the axes as
+    they are."""
+    values = line.get_data().values
+    floor = max(np.nanmax(values) / 10**_PART_DECADES, ax.dataLim.y1 / 10**_DECADES)
+    shown = values[values >= floor]
+    if floor > 0 and shown.size:
+        ax.update_datalim([(ax.dataLim.x0, shown.min())], updatex=False)
+        ax.autoscale_view(scalex=False)
 
 
-def _draw_residuals(ax: Axes, bins: _Bins, observed, counts, *, kind: str, step: bool, **kwargs):
-    if kind not in ("sigma", "ratio"):
-        raise ValueError(f"Unknown kind of residuals: {kind!r}. Must be 'sigma' or 'ratio'.")
+def _draw_residuals(
+    ax: Axes, bins: _Bins, observed, counts, *, errors=None, kind: str, step: bool, **kwargs
+):
+    if kind not in _RESIDUAL_LABELS:
+        raise ValueError(f"Unknown residuals: {kind!r}. Must be one of {list(_RESIDUAL_LABELS)}.")
     counts = np.asarray(counts, dtype=np.float64)
-    observed, model = bins.counts(observed), bins.counts(counts)
-    if model.ndim == 1:
-        mean, variance = model, model
+    observed, model, errors = bins.counts(observed), bins.counts(counts), bins.errors(errors)
+    mean = model if model.ndim == 1 else model.reshape(-1, model.shape[-1]).mean(axis=0)
+    if errors is not None:  # the errors of the data, as XSPEC's delchi
+        variance = np.square(errors)
+    elif model.ndim == 1:
+        variance = model
     else:
         draws = model.reshape(-1, model.shape[-1])
         # Counts drawn from the model (whole numbers) carry the Poisson noise, down to the
         # variance of one draw of 1 among them where they are all 0; expected counts do not,
         # and get it added.
-        mean, variance = draws.mean(axis=0), draws.var(axis=0)
-        variance = np.maximum(variance, 1 / len(draws)) if _is_whole(counts) else variance + mean
+        variance = draws.var(axis=0)
+        whole = np.all(counts == np.round(counts))
+        variance = np.maximum(variance, 1 / len(draws)) if whole else variance + mean
 
     if kind == "sigma":
         shift, scale, reference = mean, np.sqrt(variance), 0.0
@@ -173,7 +201,7 @@ def _draw_residuals(ax: Axes, bins: _Bins, observed, counts, *, kind: str, step:
     ax.axhline(reference, color="black", linewidth=0.8, zorder=1.5)
     if step:
         return _stairs(ax, bins, residuals, **kwargs)
-    lower, upper = _poisson_interval(observed)
+    lower, upper = _interval(observed, errors)
     return _errorbar(
         ax, bins, residuals, (lower - shift) / scale, (upper - shift) / scale, **kwargs
     )
@@ -183,8 +211,8 @@ def _draw_residuals(ax: Axes, bins: _Bins, observed, counts, *, kind: str, step:
 
 
 def _label(ax: Axes, *, x: str | None = None, y: str | None = None):
-    """Label the axes that have no label yet. A label only shows if the tick labels do: not
-    inside a grid of shared axes."""
+    """Label the axes that have no label yet. A label is shown only if the tick labels are
+    shown, which is not the case inside a grid of shared axes."""
     if y is not None and not ax.get_ylabel():
         ax.set_ylabel(y, visible=any(t.get_visible() for t in ax.get_yticklabels()))
     if x is not None and not ax.get_xlabel():
@@ -208,7 +236,7 @@ def _plain_log_ticks(axis):
 
 
 def _panels(ax) -> tuple[Figure, Axes, Axes | None, bool]:
-    """``(figure, spectrum axes, residual axes or None, whether the figure is new)``."""
+    """Return ``(figure, spectrum axes, residual axes or None, whether the figure is new)``."""
     if ax is None:
         fig, (top, bottom) = plt.subplots(
             2, 1, sharex=True, figsize=(6.4, 5.6), height_ratios=[3, 1], layout="constrained"
@@ -222,7 +250,8 @@ def _panels(ax) -> tuple[Figure, Axes, Axes | None, bool]:
 
 
 def _scale(axes: list, scale: str, bins) -> None:
-    """Set the scales of a spectrum and the panels under it, and frame its bins."""
+    """Set the scales of a spectrum and of the panels under it, and set the limits of the x
+    axis to the range of its bins."""
     xscale, yscale = _SCALE_TO_AXES[scale]
     axes[0].set_yscale(yscale)
     for ax in axes:
@@ -233,7 +262,7 @@ def _scale(axes: list, scale: str, bins) -> None:
 
 
 def _legend(ax: Axes):
-    """The legend of ``ax``, the data first."""
+    """Draw the legend of ``ax``, with the data first."""
     handles, labels = ax.get_legend_handles_labels()
     order = sorted(range(len(labels)), key=lambda i: labels[i] != "Observed")
     ax.legend([handles[i] for i in order], [labels[i] for i in order])

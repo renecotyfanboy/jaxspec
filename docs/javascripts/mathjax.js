@@ -1,11 +1,11 @@
 window.MathJax = {
-  loader: {load: ['[tex]/ams', '[tex]/physics']},
+  loader: {load: ['[tex]/ams']},
   tex: {
     inlineMath: [["\\(", "\\)"]],
     displayMath: [["\\[", "\\]"]],
     processEscapes: true,
     processEnvironments: true,
-    packages: {'[+]': ['ams', 'physics']}
+    packages: {'[+]': ['ams']}
   },
   options: {
     ignoreHtmlClass: ".*|",

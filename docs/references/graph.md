@@ -1,12 +1,13 @@
 # Graph engine
 
-`jaxspec.graph` is the engine below spectral models and forward models. A graph is a
-networkx `MultiDiGraph` whose edges are keyed by the label of the contribution they
-carry. Each node receives one value per contribution going through it,
-`{label: value}`, and returns the same labels. [`resolve`][jaxspec.graph.walk.resolve]
-places the reprojections between energy grids, [`fuse`][jaxspec.graph.fuse.fuse]
-multiplies the fixed linear nodes ahead of time, and
-[`evaluate`][jaxspec.graph.walk.evaluate] walks the result.
+`jaxspec.graph` is the engine used by the spectral models and the forward models. A graph
+is a networkx `MultiDiGraph`. Each edge is keyed by the label of the contribution that it
+carries. Each node receives a dictionary `{label: value}`, with one value for each
+contribution that goes through it, and returns a dictionary with the same labels. Three
+functions prepare and run the evaluation. First,
+[`resolve`][jaxspec.graph.walk.resolve] adds the reprojections between energy grids.
+Then, [`fuse`][jaxspec.graph.fuse.fuse] multiplies the fixed linear nodes ahead of time.
+Finally, [`evaluate`][jaxspec.graph.walk.evaluate] walks the resulting graph.
 
 ## Spaces
 
@@ -16,6 +17,7 @@ multiplies the fixed linear nodes ahead of time, and
         - EnergyGrid
         - LogGrid
         - log_grid
+        - extended
         - Channels
       show_root_heading: false
       show_root_toc_entry: false
@@ -62,7 +64,6 @@ multiplies the fixed linear nodes ahead of time, and
 ::: jaxspec.graph.draw
     options:
       members:
-        - draw
         - to_mermaid
       show_root_heading: false
       show_root_toc_entry: false

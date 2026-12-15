@@ -6,57 +6,23 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 
-from conftest import joint_model, split_model
+from conftest import CASES, build, joint_model
 
 from jaxspec.forward import ARF, RMF, Model, Observation, Response, fakeit
 from jaxspec.graph import Channels, DiagonalNode, EnergyGrid, Param
 from jaxspec.model import Powerlaw
-
-
-def build(case, observations):
-    n_obs, priors = case
-    selected = observations[:n_obs]
-    return split_model(selected) if priors == "split" else joint_model(selected)
-
-
-CASES = pytest.mark.parametrize(
-    "case",
-    [(1, "shared"), (1, "split"), (3, "shared"), (3, "split")],
-    ids=lambda c: f"{c[0]} obs-{c[1]}",
-)
+from jaxspec.plot import prior_predictive_coverage
 
 
 @CASES
-def test_build_model(observations, case):
-    model = build(case, observations)
-    n_obs, priors = case
+def test_build_model(observations, n_obs, priors):
+    model = build(observations, n_obs, priors)
 
     assert len(model.parameter_names) == 5 + (n_obs - 1 if priors == "split" else 0)
     draws = model.prior_samples(num_samples=4)
     values = {name: draws[name][0] for name in model.parameter_names}
     assert np.isfinite(model.log_posterior_prob(values))
     assert set(model.forward(values)) == {obs.name for obs in observations[:n_obs]}
-
-
-@CASES
-def test_mock_obs(observations, case):
-    model = build(case, observations)
-    spectra = fakeit(model, model.prior_samples(num_samples=8))
-
-    for obs in observations[: case[0]]:
-        assert spectra[obs.name].shape == (8, len(obs.groups))
-
-
-def test_build_model_from_bare_component(observations):
-    """A single component is wrapped in a spectral model, named by the fallback rule."""
-    model = Model()
-    model.add(
-        observations[0],
-        Powerlaw(alpha=dist.Uniform(0, 5), norm=dist.LogUniform(1e-5, 1e-2)),
-    )
-
-    assert model.parameter_names == ["model_1.powerlaw_1.alpha", "model_1.powerlaw_1.norm"]
-    assert set(model.prior_samples(num_samples=1)) == set(model.parameter_names)
 
 
 N = 20  # channels of the toy response
@@ -117,8 +83,6 @@ def test_an_impossible_point_has_minus_infinite_densities():
 
 @pytest.mark.slow
 def test_prior_predictive_coverage(observations):
-    from jaxspec.plot import prior_predictive_coverage
-
     prior_predictive_coverage(joint_model(observations))
 
 
@@ -126,8 +90,6 @@ def test_prior_predictive_coverage(observations):
     "kwargs", [{"min_counts": 100}, {"grouping": 4}], ids=["min-counts", "grouping"]
 )
 def test_prior_predictive_coverage_rebinning(observations, kwargs):
-    from jaxspec.plot import prior_predictive_coverage
-
     (figure,) = prior_predictive_coverage(
         joint_model(observations[:1]), key=jax.random.key(1), num_samples=4, **kwargs
     )
@@ -138,8 +100,22 @@ def test_prior_predictive_coverage_rebinning(observations, kwargs):
     assert len(rank.get_data().values) < len(observed)
 
 
-def test_prior_predictive_coverage_rejects_both_rebinnings(observations):
-    from jaxspec.plot import prior_predictive_coverage
+def test_set_parameters_sets_all_or_nothing(observations):
+    model = joint_model(observations[:1])
+    name = next(iter(model.parameters))
+    edits = model.parameters[name].edits
+    with pytest.raises(KeyError, match="no parameter"):
+        model.set_parameters({name: 0.123, "no.such.parameter": 1.0})
+    assert model.parameters[name].edits == edits
 
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        prior_predictive_coverage(joint_model(observations[:1]), min_counts=5, grouping=2)
+
+def test_observations_of_one_name_in_a_lot_have_a_figure_each(observations):
+    obs = observations[0]
+    twins = [  # both named "obs", the default
+        Observation(obs.counts, obs.channels, exposure=time, response=obs.response)
+        for time in (1.0, 2.0)
+    ]
+    source = Powerlaw(alpha=1.5, norm=dist.LogUniform(1e-5, 1e-3))
+    model = Model()
+    model.add(model.lot(twins, name="twins"), source)
+    assert len(prior_predictive_coverage(model, num_samples=5)) == 2

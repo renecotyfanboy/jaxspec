@@ -1,82 +1,99 @@
 # Internal working of `jaxspec`
 
-## Four packages
+## Internal packages
 
-- `jaxspec.graph` is the engine: the parameters, the energy grids, the nodes and the
-  walk that evaluates them. It knows nothing of spectra or files.
-- `jaxspec.data` reads the files: [OGIP](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/node5.html)
-  spectra, ARFs and RMFs. It knows nothing of models.
-- `jaxspec.model` holds the spectral components, the operators (convolutions) and the
-  spectral models.
-- `jaxspec.forward` builds, from what `data` reads, the nodes of an observation (its
-  effective area, its redistribution, its exposure, its grouping, its counts) and the
-  graph that connects them to the spectral models: [`Model`][jaxspec.forward.model.Model].
+- `jaxspec.graph` contains the engine: the parameters, the energy grids, the nodes and the
+  walk that evaluates them. This engine does not depend on spectra or files.
+- `jaxspec.data` contains the file-reader methods: [OGIP](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/node5.html)
+  spectra, ARFs and RMFs.
+- `jaxspec.model` contains the spectral model machinery and components.
+- `jaxspec.forward` contains the classes to build the forward model [`Model`][jaxspec.forward.model.Model], which is
+the link between data, instrument and spectral models.
+- `jaxspec.plot` contains the plotting functions.
+- `jaxspec.result` holds the result containers
+  [`FitResult`][jaxspec.result.FitResult].
+- `jaxspec.fit` holds the fitters (MCMC, variational inference, nested sampling).
 
 ## Contributions and paths
 
-A model is a graph of nodes. Each contribution is a path from a source, an additive
-component, to an output, an observation. A spectral model gives one contribution per
-additive component: `Tbabs() * (Powerlaw() + Blackbodyrad())` gives two, the power law
-then the absorption, and the black body then the absorption. Each use of a component is
-one node: here a single node of `Tbabs`, which both contributions go through.
+A forward model is a graph of nodes. This graph describes the links between the different quantities involved in X-ray spectroscopy,
+and will track how the contributions, defined by the source terms (generally additive components from spectral models), will
+contribute to the output terms (generally observations). A spectral model gives one
+contribution for each of its additive components. For instance,
+`Tbabs() * (Powerlaw() + Blackbodyrad())` gives two contributions: the power law followed
+by the absorption, and the black body followed by the absorption. Each use of a component
+in a model is a single node of the graph. Here, there is only one `Tbabs` node, and both
+contributions go through it (see [Spectral models as paths](../dev/spectral_model.md)).
 
-```mermaid
-flowchart LR
-    P("powerlaw");
-    B("blackbody");
-    T{{"tbabs"}};
-    A("ARF");
-    R("RMF");
-    E[/"exposure"/];
-    G("grouping");
-    O[("observation")];
-    P --> T;
-    B --> T;
-    T --> A;
-    A --> R;
-    R --> E;
-    E --> G;
-    G --> O;
-```
+The [fitting example](../examples/fitting_example.md#perform-the-inference) shows the
+graph of this model for one observation. The page on [the graph engine](../dev/graph.md)
+shows how to build such graphs by hand, node by node.
 
-The edges carry the label of their contribution, `<observation>/<model>/<component>`. A
-node receives one value per contribution going through it and gives back as many: a
-factor multiplies each of them, a matrix multiplies all of them at once. What reaches an
-observation is summed; `model.forward(components=True)` gives each contribution apart.
+In the drawing, each spectral model has one line. The contributions of the model share
+this line where their paths go through the same nodes. Each edge of the graph carries the
+label of its contribution, which is written `<observation>/<model>/<component>`. A node
+receives one value for each contribution that goes through it, and returns one value for
+each of them. For instance, a factor multiplies each value, while a matrix multiplies all
+the values in a single product. The contributions that reach an observation are summed to
+give its expected counts. You can also get each contribution separately with
+`model.forward(components=True)`.
 
-A background is two contributions of its model: one through the background spectrum,
-and one through the source spectrum, scaled by the ratio of their extraction areas.
+A background model adds two contributions to the graph. The first one goes into the
+background spectrum. The second one goes into the source spectrum, and is scaled by the
+ratio of the two extraction areas. The page
+[Forward models, case by case](../dev/forward_model.md) shows the graph obtained for each
+way of building a model.
+
+## Lots
+
+A lot is an array of observations that share the same channels, the same grouping and the
+same redistribution matrix. Typical examples are the pulses of a pulsar or the regions of
+an image. A lot is a single output of the graph. Its values have the axes of the array in
+front of the channel axis, so each node computes the values of all the observations at
+once. A parameter with one value per observation (`lot.each(prior)`) has the same leading
+axes.
 
 ## Grids
 
-Each node says on which space it takes its input. The effective area and the
-redistribution take their energy grid, the grouping its channels. A component or a
-factor takes the space of the node after it, so that nothing is converted: a source is
-integrated directly on the grid of the response. A convolution takes a grid of its own,
-wider than the one after it, or uniform in ln E for a velocity. When a node gives
-another grid than the next one takes, the flux is reprojected from one to the other.
-`model.plan()` tells the grid of each source and the reprojections.
+Each node declares the space on which it expects its input. The effective area and the
+redistribution matrix work on their energy grid, and the grouping works on the channels of
+the detector. A component or a factor has no space of its own: it uses the space of the
+next node in the path. As a result, a source is integrated directly on the energy grid of
+the response, without any conversion. An operator can require its own grid, for instance a
+grid wider than the grid of the next node, or a grid uniform in ln E for a velocity
+broadening. When the output grid of a node differs from the input grid of the next node,
+the flux is reprojected from one grid to the other. `model.plan()` lists the grid of each
+source and the reprojections.
 
 ## Parameters
 
-A parameter is a [`Param`][jaxspec.graph.param.Param]: a value, and a prior when it is
-free. Components and nodes hold theirs, and `set_parameters` changes them in place. The
-same `Param` in several places is one parameter of the model, named after the first node
-it feeds.
+A parameter is a [`Param`][jaxspec.graph.param.Param] object, which contains a value, and
+a prior when the parameter is free. Components and nodes store their own parameters, and
+`set_parameters` modifies these objects in place. If the same `Param` is used in several
+places, it is a single parameter of the model. It is named after the first node that uses
+it.
 
 ## Evaluation
 
-Everything that does not depend on the parameters is computed once, when the model is
-first evaluated: the grids, the reprojections, and the products of the fixed steps of
-each path (area, redistribution, grouping) into a single matrix. Single numbers, such as
-the exposures, are applied before it. Paths through the same response into observations
-grouped alike share this matrix, which multiplies their contributions at once.
+Every quantity that does not depend on the parameters is computed only once, when the
+model is evaluated for the first time. This includes the grids, the reprojections, and the
+product of the fixed steps of each path (effective area, redistribution, grouping), which
+is stored as a single matrix. Single numbers, such as the exposures, are applied before
+this matrix. When several paths go through the same response into observations with the
+same grouping, they share this matrix, and their contributions are multiplied in a single
+product. The page [What is computed once](../dev/evaluation.md) illustrates this with the
+example observations.
 
-When only the total counts are needed, as in a fit, the contributions that go on through
-the same steps to the same observation are summed as soon as they meet: the matrix then
-multiplies one spectrum per observation, not one per contribution.
+A fit only needs the total counts of each observation. In this case, the contributions
+that go through the same remaining steps to the same observation are summed as soon as
+their paths meet. The matrix then multiplies one spectrum per observation, instead of one
+spectrum per contribution.
 
-The arrays of the model (matrices, tables of the components, observed counts) are
-passed to the compiled functions as arguments, `model.arrays`, rather than embedded in
-them: the fitters do this, and so should any code compiling around
-[`model.forward`][jaxspec.forward.model.Model.forward].
+The arrays of the model (matrices, tables of the components, observed counts) are gathered
+in `model.arrays`. They are passed to the compiled functions as arguments, and are not
+embedded in the compiled code as constants. The fitters already do this. If you compile
+your own function around [`model.forward`][jaxspec.forward.model.Model.forward], you
+should pass `model.arrays` as an argument too.
+
+Finally, the page [From the graph to the fit](../dev/inference.md) follows a model from
+its graph to the NumPyro model, the fitters and the result.

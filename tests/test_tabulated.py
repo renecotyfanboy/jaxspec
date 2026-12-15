@@ -15,7 +15,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from astropy.io import fits
+
+from jaxspec.forward import Model
 from jaxspec.graph.space import EnergyBins
+from jaxspec.model.additive import Powerlaw
+from jaxspec.model.multiplicative import Tbabs
 from jaxspec.model.tabulated import ATable, ETable, MTable
 
 REFLIONX = (
@@ -46,8 +51,6 @@ def write_table(
     the interpolation parameters; ``spectra`` (and each ``addsp`` entry) has one row
     per grid point in C order (last parameter varying fastest).
     """
-    from astropy.io import fits
-
     addsp = addsp or []
     n_int, n_add = len(param_specs), len(add_names)
     max_vals = max(len(p["values"]) for p in param_specs)
@@ -517,8 +520,6 @@ class TestLoader:
         ids=["nxfltexp", "nnptfile", "param-count", "numbvals-mismatch"],
     )
     def test_loader_validation_on_corrupted_files(self, tmp_path, corrupt, match):
-        from astropy.io import fits
-
         path = one_param(path=tmp_path / "valid.fits", energ_lo=[1.0], energ_hi=[2.0])
         with fits.open(path) as hdul:
             corrupt(hdul)
@@ -549,8 +550,6 @@ class TestLoader:
             )
 
     def test_spectra_row_count_mismatch_raises(self, tmp_path):
-        from astropy.io import fits
-
         path = one_param(path=tmp_path / "valid.fits", energ_lo=[1.0], energ_hi=[2.0])
         with fits.open(path) as hdul:
             truncated = fits.BinTableHDU(data=hdul["SPECTRA"].data[:-1], name="SPECTRA")
@@ -598,9 +597,6 @@ class TestLoader:
         # The response grid (0.05-16 keV for PN) is wider than the fit band: a table
         # cropped to the fit band would leave the bins below 0.5 keV unabsorbed (MTable,
         # ETable) or empty (ATable), and the RMF folds them into the fit channels.
-        from jaxspec.forward import Model
-        from jaxspec.model.additive import Powerlaw
-
         edges = np.geomspace(0.01, 50.0, 201)
         path = one_param(
             path=tmp_path / "wide.fits",
@@ -625,8 +621,6 @@ class TestLoader:
 
     @pytest.mark.parametrize("cls", [ATable, ETable])
     def test_a_cropped_table_raises_in_the_photon_flux(self, tmp_path, cls):
-        from jaxspec.model.additive import Powerlaw
-
         edges = np.geomspace(0.01, 50.0, 201)
         path = one_param(
             path=tmp_path / "wide.fits",
@@ -650,9 +644,6 @@ class TestLoader:
     def test_a_table_narrower_than_the_grid_is_used_as_is(self, tmp_path, observations):
         # The file itself does not reach the grid's ends: nothing was cropped away, the
         # out-of-range factor applies as documented.
-        from jaxspec.forward import Model
-        from jaxspec.model.additive import Powerlaw
-
         path = one_param(
             path=tmp_path / "narrow.fits", energ_lo=[1.0], energ_hi=[2.0], additive=False
         )
@@ -693,8 +684,6 @@ class TestIntegration:
         }
 
     def test_composition_in_a_spectral_model(self, tmp_path, unit_line_table):
-        from jaxspec.model.multiplicative import Tbabs
-
         mtable_path = one_param(
             path=tmp_path / "mt.fits",
             energ_lo=[0.1],

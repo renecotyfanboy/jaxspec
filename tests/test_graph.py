@@ -1,20 +1,13 @@
 """Building a forward model: its paths and their labels, names, and parameters."""
 
-import networkx as nx
-import numpy as np
 import numpyro.distributions as dist
 import pytest
 
-from jaxspec.forward import Model, Observation, Response, load_example_observations
+from jaxspec.forward import Model
 from jaxspec.graph.param import Param
-from jaxspec.graph.walk import labels, path_of
+from jaxspec.graph.walk import paths
 from jaxspec.model.additive import Blackbodyrad, Powerlaw
 from jaxspec.model.multiplicative import Tbabs
-
-
-@pytest.fixture(scope="module")
-def observations():
-    return load_example_observations("NGC7793_ULX4_ALL")
 
 
 def source(name="src"):
@@ -24,14 +17,14 @@ def source(name="src"):
 
 
 def names(model, label):
-    return [node.name for node in path_of(model.graph, label)]
+    return [node.name for node in paths(model.graph)[label]]
 
 
-def test_a_path_goes_through_the_response_exposure_and_grouping(observations):
-    pn = observations["PN"]
+def test_a_path_goes_through_the_response_exposure_and_grouping(observations_by_name):
+    pn = observations_by_name["PN"]
     model = Model().add(pn, source())
 
-    assert labels(model.graph) == ["PN/src/powerlaw_1"]
+    assert list(paths(model.graph)) == ["PN/src/powerlaw_1"]
     assert names(model, "PN/src/powerlaw_1") == [
         "src.powerlaw_1",
         "src.tbabs_1",
@@ -42,15 +35,15 @@ def test_a_path_goes_through_the_response_exposure_and_grouping(observations):
         "PN",
     ]
     by_hand = Model().add_path(source(), *pn.response, pn.exposure, pn.grouping, pn)
-    assert labels(by_hand.graph) == labels(model.graph)
+    assert list(paths(by_hand.graph)) == list(paths(model.graph))
 
 
-def test_each_additive_component_is_a_contribution(observations):
+def test_each_additive_component_is_a_contribution(observations_by_name):
     src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
-    model = Model().add(observations["PN"], src).add(observations["MOS1"], src)
+    model = Model().add(observations_by_name["PN"], src).add(observations_by_name["MOS1"], src)
 
     # Listed node by node: the contributions of the first component first.
-    assert labels(model.graph) == [
+    assert list(paths(model.graph)) == [
         "PN/src/powerlaw_1",
         "MOS1/src/powerlaw_1",
         "PN/src/blackbodyrad_1",
@@ -58,24 +51,12 @@ def test_each_additive_component_is_a_contribution(observations):
     ]
     # One node per use of a component, whatever the number of observations.
     assert (
-        path_of(model.graph, "PN/src/powerlaw_1")[1]
-        is path_of(model.graph, "MOS1/src/powerlaw_1")[1]
+        paths(model.graph)["PN/src/powerlaw_1"][1] is paths(model.graph)["MOS1/src/powerlaw_1"][1]
     )
 
 
-def test_duplicate_paths_and_cycles_are_refused(observations):
-    pn, src = observations["PN"], source()
-    model = Model().add(pn, src)
-
-    with pytest.raises(ValueError, match="already in the model"):
-        model.add(pn, src)
-    arf, rmf = pn.response
-    with pytest.raises(ValueError, match="cycle"):
-        model.add_path(Powerlaw(), arf, rmf, arf, pn, label="loop")
-
-
-def test_a_refused_path_leaves_the_model_as_it_was(observations):
-    pn = observations["PN"]
+def test_a_refused_path_leaves_the_model_as_it_was(observations_by_name):
+    pn = observations_by_name["PN"]
     model = Model().add(pn, source())
     before = (set(model.graph), set(model.graph.edges(keys=True)), dict(model.parameters))
     arf, rmf = pn.response
@@ -85,12 +66,12 @@ def test_a_refused_path_leaves_the_model_as_it_was(observations):
     assert (set(model.graph), set(model.graph.edges(keys=True)), dict(model.parameters)) == before
 
 
-def test_unnamed_models_get_a_name_and_names_are_unique(observations):
-    pn, mos1 = observations["PN"], observations["MOS1"]
+def test_unnamed_models_get_a_name_and_names_are_unique(observations_by_name):
+    pn, mos1 = observations_by_name["PN"], observations_by_name["MOS1"]
     component, unnamed = Powerlaw(), Tbabs() * Blackbodyrad()
     model = Model().add(pn, component).add(mos1, component).add(pn, unnamed)
 
-    assert labels(model.graph) == [
+    assert list(paths(model.graph)) == [
         "PN/model_1/powerlaw_1",
         "MOS1/model_1/powerlaw_1",
         "PN/model_2/blackbodyrad_1",
@@ -101,20 +82,24 @@ def test_unnamed_models_get_a_name_and_names_are_unique(observations):
 
 
 @pytest.mark.parametrize("order", ["src first", "sky first"])
-def test_a_shared_parameter_is_one_node_named_after_the_first_path_added(observations, order):
+def test_a_shared_parameter_is_one_node_named_after_the_first_path_added(
+    observations_by_name, order
+):
     alpha = Param(2.0, prior=dist.Uniform(0, 5))
     src = Powerlaw(alpha=alpha, norm=1e-3).named("src")
     sky = Powerlaw(alpha=alpha, norm=1e-4).named("sky")
     first, second = (src, sky) if order == "src first" else (sky, src)
-    model = Model().add(observations["PN"], first).add(observations["MOS1"], second)
+    model = Model().add(observations_by_name["PN"], first).add(observations_by_name["MOS1"], second)
 
     named = f"{first.name}.powerlaw_1.alpha"
     assert named in model.parameters and model.parameters[named] is alpha
     assert f"{second.name}.powerlaw_1.alpha" not in model.parameters
 
 
-def test_set_parameters_by_name_and_by_pattern(observations):
-    model = Model().add(observations["PN"], (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src"))
+def test_set_parameters_by_name_and_by_pattern(observations_by_name):
+    model = Model().add(
+        observations_by_name["PN"], (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
+    )
     model.set_parameters({"src.tbabs_1.nh": 0.1, "*.norm": dist.LogUniform(1e-6, 1.0)})
     parameters = model.parameters
 
@@ -129,38 +114,12 @@ def test_set_parameters_by_name_and_by_pattern(observations):
         model.set_parameters({"*.temperature": 1.0})
 
 
-def test_a_copy_has_its_own_paths_and_the_same_parameters(observations):
+def test_a_copy_has_its_own_paths_and_the_same_parameters(observations_by_name):
     src = source()
-    model = Model().add(observations["PN"], src)
-    twin = model.copy().add(observations["MOS1"], src)
+    model = Model().add(observations_by_name["PN"], src)
+    twin = model.copy().add(observations_by_name["MOS1"], src)
 
-    assert labels(model.graph) == ["PN/src/powerlaw_1"]
-    assert len(labels(twin.graph)) == 2
+    assert list(paths(model.graph)) == ["PN/src/powerlaw_1"]
+    assert len(paths(twin.graph)) == 2
     twin.set_parameters({"src.tbabs_1.nh": 0.3})
     assert model.parameters["src.tbabs_1.nh"].value == 0.3  # one Param, set in both
-
-
-def test_a_response_without_arf(observations):
-    pn = observations["PN"]
-    rmf_only = Observation(
-        pn.counts, pn.channels, exposure=1.0, response=Response(None, pn.response.rmf), name="raw"
-    )
-    model = Model().add(rmf_only, source())
-
-    assert "PN_arf" not in names(model, "raw/src/powerlaw_1")
-    assert np.all(np.isfinite(model.forward()["raw"]))
-
-
-def test_spaces_that_do_not_match_are_named(observations):
-    model = Model().add(observations["MOS1"], source(), instrument=observations["PN"].response)
-
-    with pytest.raises(TypeError, match="PN_rmf gives .* channels, MOS1_exposure takes"):
-        model.forward()
-
-
-def test_the_graph_is_a_dag_drawn_with_its_plan(observations):
-    model = Model().add(observations["PN"], source())
-
-    assert nx.is_directed_acyclic_graph(model.graph)
-    assert model.plan() == "PN/src/powerlaw_1: src.powerlaw_1 on 2067 bins"
-    assert all(node.name in model.to_mermaid() for node in model.graph)

@@ -1,14 +1,27 @@
 """The fitters: what they return, and what they compile."""
 
-import warnings
+import subprocess
+import sys
 
 import jax
 import numpy as np
+import numpyro
+import numpyro.distributions as dist
 import pytest
 
-from conftest import _quick_fit, joint_model, source_model
+from conftest import joint_model, source_model
+from helpers import no_captured_constants
+from numpyro.infer import Predictive, log_likelihood
+from numpyro.infer.autoguide import AutoLaplaceApproximation
+from numpyro.optim import Adam
 
 from jaxspec.fit import MCMCFitter, NSFitter, VIFitter
+from jaxspec.fit._fitter._ns import _converged
+from jaxspec.fit._fitter._vi import _settled
+from jaxspec.forward import Model
+from jaxspec.graph import DiagonalNode, Param
+from jaxspec.model.additive import Powerlaw
+from jaxspec.model.multiplicative import Tbabs
 
 FREE = {
     "src.blackbodyrad_1.kT",
@@ -17,26 +30,14 @@ FREE = {
     "src.powerlaw_1.norm",
     "src.tbabs_1.nh",
 }
-
-
-@pytest.fixture
-def no_captured_constants():
-    """Turn the warning about arrays embedded in a compiled program into an error."""
-    previous = jax.config.jax_captured_constants_warn_bytes
-    jax.config.update("jax_captured_constants_warn_bytes", 1_000_000)
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message="A large amount of constants")
-            yield
-    finally:
-        jax.config.update("jax_captured_constants_warn_bytes", previous)
+TINY = dict(num_chains=1, num_warmup=5, num_samples=5, mcmc_kwargs={"progress_bar": False})
 
 
 def test_inference_data_groups_and_names(quick_joint_result):
     inference_data = quick_joint_result.inference_data
     observed = {"observed.PN", "observed.MOS1", "observed.MOS2"}
 
-    assert set(inference_data.groups()) == {
+    assert set(inference_data.children) == {
         "posterior",
         "prior",
         "posterior_predictive",
@@ -58,12 +59,6 @@ def test_nodes_named_with_an_underscore_keep_their_parameters(observations):
     """A node name may start with "_": its parameters stay in every group, while the
     private sites of the NumPyro model (such as an auto guide's ``_auto_latent``) do not.
     """
-    import numpyro
-    import numpyro.distributions as dist
-
-    from jaxspec.forward import Model
-    from jaxspec.graph import DiagonalNode, Param
-
     cross = DiagonalNode("_cross", Param(1.0, prior=dist.Uniform(0.8, 1.2)))
     model = Model().add(observations[0], source_model(), cross)
 
@@ -71,9 +66,7 @@ def test_nodes_named_with_an_underscore_keep_their_parameters(observations):
         numpyro.sample("_private", dist.Normal(0.0, 1.0))
         model.numpyro_model(arrays, observed)
 
-    result = MCMCFitter(model, numpyro_model=numpyro_model).fit(
-        num_chains=1, num_warmup=20, num_samples=20, mcmc_kwargs={"progress_bar": False}
-    )
+    result = MCMCFitter(model, numpyro_model=numpyro_model).fit(**TINY)
 
     inference_data = result.inference_data
     assert set(inference_data.posterior.data_vars) == FREE | {"_cross.factor"}
@@ -89,21 +82,61 @@ def test_the_fitter_keeps_its_own_paths(observations):
     assert set(fitter.model.observations) == {"PN"}
 
 
-TINY = dict(num_chains=1, num_warmup=5, num_samples=5, mcmc_kwargs={"progress_bar": False})
-
-
 def test_a_result_keeps_its_parameters_as_fitted(observations):
     """Setting a parameter after a fit changes neither the result nor its fluxes: it noted
     what was free and the value of what was fixed."""
     model = joint_model(observations[:1])
     model.set_parameters({"src.blackbodyrad_1.norm": 10.0})
     result = MCMCFitter(model).fit(**TINY)
-    flux = result.photon_flux(0.5, 2.0)
+    flux = result.flux(0.5, 2.0)
     model.set_parameters({"src.blackbodyrad_1.norm": 1.0, "src.tbabs_1.nh": 0.3})
 
     np.testing.assert_array_equal(result.input_parameters["src.blackbodyrad_1.norm"], 10.0)
     assert "src.tbabs_1.nh" in result._varying()
-    np.testing.assert_array_equal(result.photon_flux(0.5, 2.0), flux)
+    np.testing.assert_array_equal(result.flux(0.5, 2.0), flux)
+
+
+def test_rng_key_reaches_the_predictive_draws(observations, monkeypatch):
+    """The predictive draws take a key of their own from ``rng_key``."""
+    keys = []
+    build = MCMCFitter.build_inference_data
+
+    def recorded(self, *args, key=None, **kwargs):
+        keys.append(key)
+        return build(self, *args, key=key, **kwargs)
+
+    monkeypatch.setattr(MCMCFitter, "build_inference_data", recorded)
+    model = joint_model(observations[:1])
+    first, second = (MCMCFitter(model).fit(rng_key=seed, **TINY) for seed in (0, 1))
+
+    assert keys[0] is not None and not np.array_equal(
+        jax.random.key_data(keys[0]), jax.random.key_data(keys[1])
+    )
+    assert not np.array_equal(
+        first.inference_data.posterior_predictive["observed.PN"],
+        second.inference_data.posterior_predictive["observed.PN"],
+    )
+
+
+def test_one_run_per_draw_gives_what_numpyro_gives(quick_joint_result):
+    """The predictive counts and the log-likelihood come from one run of the model per draw:
+    the counts NumPyro's Predictive draws with the same key, the log-likelihood its
+    log_likelihood gives."""
+    posterior = quick_joint_result.inference_data.posterior
+    samples = {k: v.values.reshape(-1, *v.shape[2:]) for k, v in posterior.data_vars.items()}
+    fitter = MCMCFitter(quick_joint_result.model)
+    key = jax.random.key(3)
+    data = fitter.build_inference_data(samples, key=key)
+
+    arrays = fitter.model.arrays
+    predictive = Predictive(fitter.numpyro_model, samples)
+    counts = predictive(jax.random.split(key)[0], arrays, observed=False)
+    likelihood = log_likelihood(fitter.numpyro_model, samples, arrays)
+    for site in ("observed.PN", "observed.MOS1", "observed.MOS2"):
+        np.testing.assert_array_equal(data.posterior_predictive[site].values[0], counts[site])
+        np.testing.assert_allclose(
+            data.log_likelihood[site].values[0], likelihood[site], rtol=1e-12
+        )
 
 
 def test_an_own_numpyro_model_fits_the_model_as_it_is(observations):
@@ -124,9 +157,6 @@ def test_an_own_numpyro_model_fits_the_model_as_it_is(observations):
 def test_other_observed_sites_are_not_likelihood_factors(observations):
     """A measurement or a factor in a NumPyro model of your own is neither a likelihood
     term of an observation nor a posterior variable."""
-    import numpyro
-    import numpyro.distributions as dist
-
     model = joint_model(observations[:1])
 
     def numpyro_model(arrays, observed=True):
@@ -147,9 +177,6 @@ def test_other_observed_sites_are_not_likelihood_factors(observations):
 
 def test_importing_the_fitters_leaves_the_backend_alone():
     """The device count can still be set after the import (numpyro.set_host_device_count)."""
-    import subprocess
-    import sys
-
     code = (
         "import jaxspec.fit, jaxspec.plot, jaxspec.result; from jax._src import xla_bridge; "
         "assert not xla_bridge._backends"
@@ -165,25 +192,18 @@ def test_laplace_posterior_has_the_fitted_covariance(observations):
     the MAP, silently. The model is small and the optimiser reaches the MAP, where the
     Hessian is positive definite: otherwise numpyro legitimately falls back to a point.
     """
-    import numpyro.distributions as dist
-
-    from numpyro.infer.autoguide import AutoLaplaceApproximation
-    from numpyro.optim import Adam
-
-    from jaxspec.model.additive import Powerlaw
-    from jaxspec.model.multiplicative import Tbabs
-
     source = (
         Tbabs(nh=dist.Uniform(0, 1))
         * Powerlaw(alpha=dist.Uniform(0, 5), norm=dist.LogUniform(1e-5, 1e-2))
     ).named("src")
     fitter = VIFitter(joint_model(observations[:1], source))
-    result = fitter.fit(
-        num_steps=2000,
-        num_samples=100,
-        guide=AutoLaplaceApproximation(fitter.numpyro_model),
-        optimizer=Adam(1e-2),
-    )
+    with no_captured_constants():  # and VI compiles no array of the model
+        result = fitter.fit(
+            num_steps=2000,
+            num_samples=100,
+            guide=AutoLaplaceApproximation(fitter.numpyro_model),
+            optimizer=Adam(1e-2),
+        )
 
     posterior = result.inference_data.posterior
     assert set(posterior.data_vars) == {
@@ -197,14 +217,6 @@ def test_laplace_posterior_has_the_fitted_covariance(observations):
         assert np.std(samples) / np.abs(np.mean(samples)) > 1e-6, name
 
 
-def test_nuts_compiles_no_array(observations, no_captured_constants):
-    _quick_fit(joint_model(observations))
-
-
-def test_vi_compiles_no_array(observations, no_captured_constants):
-    VIFitter(joint_model(observations)).fit(num_steps=10, num_samples=10)
-
-
 @pytest.mark.slow
 def test_nested_sampling_keeps_dotted_names(observations):
     """jaxns needs identifiers: sites are renamed for the run and back afterwards."""
@@ -215,16 +227,29 @@ def test_nested_sampling_keeps_dotted_names(observations):
 
     assert set(result.inference_data.posterior.data_vars) == FREE
     assert np.isfinite(result.inference_data.attrs["log_Z_mean"])
+    assert not result.converged  # stopped by max_samples
+
+
+def test_vi_converges_once_its_loss_no_longer_moves():
+    noise = np.random.default_rng(0).standard_normal(1000)
+
+    assert _settled(100 + noise)
+    assert not _settled(np.linspace(200, 100, 1000) + noise)
+    assert not _settled(np.full(1000, np.nan))
+
+
+def test_nested_sampling_converges_on_a_criterion_not_on_its_budget():
+    small_remaining_evidence, max_samples, plateau = 1 << 2, 1 << 0, 1 << 7
+
+    assert _converged(small_remaining_evidence)
+    assert _converged(small_remaining_evidence | max_samples)
+    assert not _converged(max_samples)
+    assert not _converged(small_remaining_evidence | plateau)
 
 
 def test_an_own_numpyro_model(observations):
     """The escape hatch: a NumPyro model calling the user's model on its arrays, with a
     prior of its own for the cross-calibration of MOS1."""
-    import numpyro
-    import numpyro.distributions as dist
-
-    from jaxspec.graph import DiagonalNode, Param
-
     pn, mos1 = observations[:2]
     src = source_model()
     model = joint_model([pn], src)
@@ -242,9 +267,42 @@ def test_an_own_numpyro_model(observations):
                     obs=arrays["data"][name] if observed else None,
                 )
 
-    result = MCMCFitter(model, numpyro_model=numpyro_model).fit(
-        num_chains=1, num_warmup=10, num_samples=10, mcmc_kwargs={"progress_bar": False}
-    )
+    result = MCMCFitter(model, numpyro_model=numpyro_model).fit(**TINY)
 
     columns = set(result.to_chain("test").samples.columns)
     assert columns == FREE | {"MOS1_cal.factor", "scale", "weight"}
+
+
+def test_a_result_reads_the_parameters_a_numpyro_model_of_ones_own_samples(observations):
+    """A parameter without prior in the model, sampled under its name by the NumPyro model
+    given to the fitter, is a free one for the result."""
+    obs = observations[0]
+    model = Model().add(obs, Powerlaw().named("own"))
+
+    def numpyro_model(arrays, observed=True):
+        values = {
+            "own.powerlaw_1.alpha": numpyro.sample("own.powerlaw_1.alpha", dist.Uniform(0, 5)),
+            "own.powerlaw_1.norm": numpyro.sample(
+                "own.powerlaw_1.norm", dist.LogUniform(1e-5, 1e-2)
+            ),
+        }
+        counts = model.forward(values, arrays)[obs.name]
+        with numpyro.plate(f"observed_plate.{obs.name}", counts.shape[-1]):
+            numpyro.sample(
+                f"observed.{obs.name}",
+                dist.Poisson(counts),
+                obs=arrays["data"][obs.name] if observed else None,
+            )
+
+    result = MCMCFitter(model, numpyro_model=numpyro_model).fit(**TINY)
+
+    drawn = result.inference_data.posterior["own.powerlaw_1.alpha"].values
+    read = np.asarray(result.input_parameters["own.powerlaw_1.alpha"])
+    np.testing.assert_allclose(read.ravel(), drawn.ravel())  # not the default of the Param
+
+
+def test_an_ensemble_has_two_walkers_per_free_value_by_default(observations):
+    model = Model().add(observations[0], source_model())
+    walkers = 2 * len(model.parameter_names)
+    result = MCMCFitter(model).fit(sampler="aies", **(TINY | dict(num_chains=None)))
+    assert result.inference_data.posterior.sizes["chain"] == walkers

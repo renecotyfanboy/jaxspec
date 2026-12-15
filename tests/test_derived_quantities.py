@@ -13,6 +13,7 @@ import pytest
 from conftest import joint_model
 from helpers import disk_band_photon_flux
 
+from jaxspec.forward import Model
 from jaxspec.model._additive.disk import STANDARD_RADIAL_EXPONENT
 from jaxspec.model.additive import Blackbodyrad, Diskbb, Powerlaw
 from jaxspec.model.multiplicative import Tbabs
@@ -96,8 +97,6 @@ def test_a_model_on_several_observations_registers_one_site(observations):
 
 def test_distinct_models_register_one_site_each(observations):
     """One model per observation: each registers its own site."""
-    from jaxspec.forward import Model
-
     model = Model()
     for obs in observations:
         model.add(obs, disk_source(f"src_{obs.name}"))

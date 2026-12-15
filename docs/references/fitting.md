@@ -1,6 +1,6 @@
 # Fitting
 
-Every fitter is built the same way, from a forward model:
+Every fitter is built from a forward model, in the same way.
 
 ::: jaxspec.fit.Fitter
     options:

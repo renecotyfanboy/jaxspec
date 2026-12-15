@@ -20,11 +20,11 @@ import numpy as np
 
 from scipy.fft import next_fast_len
 
-from ...graph.param import Param, param, param_set, to_param
+from ...graph.param import Param, check_known, param, param_set, to_param
 from ...util.online_storage import table_manager
 from ..abc import AdditiveComponent
+from ..operators import C_KMS
 
-C_KMS = 299792.458
 MU_C2_KEV = 931494.0  # atomic mass unit * c^2 [keV]
 NORM_CONST = 1.0e14  # maps table emissivities to the XSPEC norm convention
 TABLE_RESOURCE = "apec_cie_v3.1.3.npz"
@@ -108,7 +108,7 @@ def restrict_band(
 
 
 def _fft_length(n_cont_bins: int) -> int:
-    """Length of the zero-padded continuum spectra, for a linear FFT convolution."""
+    """Return the length of the zero-padded continuum spectra, for a linear FFT convolution."""
     return next_fast_len(n_cont_bins + 256)
 
 
@@ -143,13 +143,15 @@ def restricted_table(
     )
 
 
-# The float64 switch is part of the cache keys: device arrays keep the dtype of their
-# first load.
+# Cached: the FFT of the table and its copy on the device are done once per process, and
+# components share the buffers. The float64 switch is part of the cache keys: device
+# arrays keep the dtype of their first load.
 @lru_cache(maxsize=2)
 def _runtime_table(x64: bool) -> dict[str, jax.Array]:
     return _prepare_runtime_table(load_apec_table())
 
 
+# Cached likewise per band (bounded: a fit uses a few bands, a new one evicts the oldest).
 @lru_cache(maxsize=8)
 def _restricted_table(e_lo_band, e_hi_band, z_max, margin_frac, x64):
     return _prepare_runtime_table(
@@ -230,7 +232,6 @@ def apec_flux(
     kT,
     abund_vec,
     sigma_v,
-    z,
     norm,
     *,
     E0,
@@ -248,8 +249,10 @@ def apec_flux(
     """Return integrated line and continuum photon flux per output bin.
 
     ``abund_vec`` contains 30 abundances relative to AG89 solar. ``k_window`` and
-    ``line_chunks`` are static; ``line_chunks=None`` selects the batch count automatically.
-    Bins may be non-contiguous.
+    ``line_chunks`` are static, and ``line_chunks=None`` selects the batch count automatically.
+    Bins may be non-contiguous. All the energies are in the rest frame of the source. The
+    component applies its redshift to the bins that it gives to this function, as every other
+    component does.
     """
     e_low = jnp.asarray(e_low)
     e_high = jnp.asarray(e_high)
@@ -258,11 +261,10 @@ def apec_flux(
 
     g_now = _interp_T(logTg, g, kT)
     A = norm * NORM_CONST * abund_vec[Zidx] * g_now
-    E_obs = E0 / (1.0 + z)
     # The 1e-24 floor keeps flux and gradients finite at kT = v = 0.
     turb2 = (sigma_v / C_KMS) ** 2 + 1e-24
-    s = jnp.sqrt(2.0) * E_obs * jnp.sqrt(kT / (Amass * MU_C2_KEV) + turb2)
-    line_flux = _line_flux(e_low, e_high, A, E_obs, s, M, K, line_chunks)
+    s = jnp.sqrt(2.0) * E0 * jnp.sqrt(kT / (Amass * MU_C2_KEV) + turb2)
+    line_flux = _line_flux(e_low, e_high, A, E0, s, M, K, line_chunks)
 
     # Gaussian broadening in log-energy is a Fourier-space multiplication.
     edges = jnp.asarray(E_ref_edges)
@@ -279,21 +281,19 @@ def apec_flux(
     cont_sum = jnp.fft.irfft(spec, n=n_fft)[:Nc].astype(float)
     zero = jnp.zeros(1, cont_sum.dtype)
     forward = jnp.concatenate([zero, jnp.cumsum(cont_sum)])
-    lo, hi = e_low * (1.0 + z), e_high * (1.0 + z)
-    forward_lo = jnp.interp(lo, edges, forward)
-    cont = jnp.interp(hi, edges, forward) - forward_lo
+    forward_lo = jnp.interp(e_low, edges, forward)
+    cont = jnp.interp(e_high, edges, forward) - forward_lo
     if cont_sum.dtype != jnp.float64:
         # In single precision, each bin differences the cumulative flux counted from the
         # nearer end of the table, so that a faint bin never subtracts two large totals.
         backward = jnp.concatenate([jnp.cumsum(cont_sum[::-1])[::-1], zero])
-        backward_lo = jnp.interp(lo, edges, backward)
+        backward_lo = jnp.interp(e_low, edges, backward)
         cont = jnp.where(
-            forward_lo < backward_lo, cont, backward_lo - jnp.interp(hi, edges, backward)
+            forward_lo < backward_lo, cont, backward_lo - jnp.interp(e_high, edges, backward)
         )
     cont_flux = norm * NORM_CONST * cont
 
-    # Account for cosmological time dilation.
-    return (line_flux.astype(cont_flux.dtype) + cont_flux) / (1.0 + z)
+    return line_flux.astype(cont_flux.dtype) + cont_flux
 
 
 # The component evaluates through this wrapper: the tables are arguments of the compiled
@@ -332,10 +332,12 @@ def suggest_k_window(
 
 @lru_cache
 def _abundance_ratio(abundance_table: str) -> np.ndarray:
-    """Abundances of a solar table relative to AG89.
+    """Return the abundances of a solar table relative to AG89.
 
-    Cached, so that components built alike share the array by identity and are evaluated
-    in one batch.
+    The result is cached. Components that are built alike therefore share the array by
+    identity, and they are evaluated in one batch. The cache is unbounded, but it is keyed on
+    the name of a table and there are only a few tables. An unknown name raises an error and
+    is not cached.
     """
     if abundance_table == "angr":
         return np.ones(len(ELEMENT_SYMBOLS))
@@ -355,20 +357,20 @@ class APEC(AdditiveComponent):
     r"""Collisionally ionized plasma emission from AtomDB 3.1.3.
 
     This component represents the XSPEC `apec`, `bapec`, `vapec`, `bvapec`, `vvapec` and
-    `bvvapec` variants. Lines and the pseudo-continuum are thermally broadened; setting
+    `bvvapec` variants. Lines and the pseudo-continuum are thermally broadened, and
     ``broadening=True`` adds turbulent velocity broadening.
 
     !!! abstract "Parameters"
         * $kT$ (`kT`) $\left[\text{keV}\right]$ : Plasma temperature
         * $A$ (`abund`) $\left[\text{dimensionless}\right]$ : Abundance of the 12 vapec metals
-          relative to solar; available when ``abundances="fixed"``
+          relative to solar, available when ``abundances="fixed"``
         * $A_Z$ (`He`, `C`, `N`, `O`, `Ne`, `Mg`, `Al`, `Si`, `S`, `Ar`, `Ca`, `Fe`, `Ni`)
-          $\left[\text{dimensionless}\right]$ : Individual abundances relative to solar;
+          $\left[\text{dimensionless}\right]$ : Individual abundances relative to solar,
           available when ``abundances="free"``
         * $A_Z$ (`H`, `He`, ..., `Zn`) $\left[\text{dimensionless}\right]$ : All 30 individual
-          abundances relative to solar; available when ``abundances="all"``
+          abundances relative to solar, available when ``abundances="all"``
         * $v$ (`velocity`) $\left[\text{km s}^{-1}\right]$ : Gaussian turbulent velocity
-          broadening; available when ``broadening=True``
+          broadening, available when ``broadening=True``
         * $z$ (`redshift`) $\left[\text{dimensionless}\right]$ : Redshift
         * $K$ (`norm`) : Normalization
           $\frac{10^{-14}}{4\pi \left[D_A (1+z)\right]^2} \int n_e n_H dV$ (XSPEC convention)
@@ -379,17 +381,18 @@ class APEC(AdditiveComponent):
           abundances, or ``"all"`` for all 30 elements
         * `abundance_table` : solar abundance scale from
           [`abundance_table`][jaxspec.util.abundance.abundance_table]
-        * `energy_band` : optional observed ``(e_min, e_max)`` band in keV; flux outside this
-          band is unavailable
+        * `energy_band` : optional observed ``(e_min, e_max)`` band in keV. Only the lines
+          that can reach it are computed: give the band of the data, a fit on a Resolve grid
+          runs about 20 times faster. The flux outside this band is unavailable
         * `k_window` : number of nearby output bins receiving each line. ``"auto"`` (default)
-          sizes it from the energy grid, for kT ≤ 15 keV and v ≤ 500 km/s; pass an integer
+          sizes it from the energy grid, for kT ≤ 15 keV and v ≤ 500 km/s. Pass an integer
           for broader lines
-        * `line_chunks` : static line batch count; ``None`` selects it automatically
+        * `line_chunks` : static line batch count. ``None`` selects it automatically
         * `z_max` : largest redshift covered by ``energy_band``
 
     !!! warning
-        Constructor arguments are static; changing them requires a new component and JIT
-        compilation. The evaluation is compiled once per energy grid shape and window; the
+        Constructor arguments are static: changing them requires a new component and JIT
+        compilation. The evaluation is compiled once per energy grid shape and window. The
         tables are device arrays shared by the components built for the same band and passed
         as arguments of that compiled function. Enable JAX float64 for full table precision.
 
@@ -436,9 +439,7 @@ class APEC(AdditiveComponent):
         symbols = {"fixed": ("abund",), "free": VAPEC_SYMBOLS, "all": ELEMENT_SYMBOLS}
         if abundances not in symbols:
             raise ValueError(f"abundances must be 'fixed', 'free' or 'all', got {abundances!r}")
-        unknown = set(abundance_values) - set(symbols[abundances])
-        if unknown:
-            raise TypeError(f"Unknown parameters {sorted(unknown)} for abundances={abundances!r}")
+        check_known(abundance_values, symbols[abundances], f"APEC(abundances={abundances!r})")
         self.abundance_params = tuple(
             (symbol, to_param(abundance_values.get(symbol), 1.0)) for symbol in symbols[abundances]
         )
@@ -451,8 +452,6 @@ class APEC(AdditiveComponent):
             self.k_window = int(k_window)
 
         self.abundances = abundances
-        if line_chunks is not None and int(line_chunks) < 1:
-            raise ValueError(f"line_chunks must be a positive integer or None, got {line_chunks!r}")
         self.line_chunks = None if line_chunks is None else int(line_chunks)
         self.tables = (
             restricted_table(*energy_band, z_max=z_max)
@@ -466,10 +465,10 @@ class APEC(AdditiveComponent):
         return suggest_k_window(e_low, e_high, self.tables)
 
     def prepare(self, e_low, e_high) -> APEC:
-        """This component with its line window sized for these concrete bins.
+        """Return this component with its line window sized for these concrete bins.
 
-        An explicit ``k_window`` is kept, with a warning if it is smaller than the suggested
-        one; ``"auto"`` is resolved on a copy.
+        An explicit ``k_window`` is kept, and the component warns if it is smaller than the
+        suggested window. With ``"auto"``, the window is set on a copy of the component.
         """
         needed = self._suggest_k_window(e_low, e_high)
         if self.k_window is not None:
@@ -496,14 +495,14 @@ class APEC(AdditiveComponent):
             vector = jnp.stack([values[symbol] for symbol in ELEMENT_SYMBOLS])
         return vector * self._ab_ratio
 
-    def integrated_continuum(self, e_low, e_high, *, kT, redshift, norm, velocity=0.0, **abund):
+    def integrated_continuum(self, e_low, e_high, *, kT, norm, velocity=0.0, **abund):
         k_window = self.k_window
         if k_window is None:
             if isinstance(e_low, jax.core.Tracer):
                 raise ValueError(
                     "APEC k_window='auto' needs concrete energies to size its line window: "
-                    "evaluate a model prepared for this grid (model.prepare(e_low, e_high)), "
-                    "or pass k_window=... at construction."
+                    "evaluate it in a spectral model (photon_flux, a Model), which sizes it "
+                    "for each grid, or pass k_window=... at construction."
                 )
             k_window = self._suggest_k_window(e_low, e_high)
         return _apec_flux_jit(
@@ -512,7 +511,6 @@ class APEC(AdditiveComponent):
             kT,
             self._abund_vector(abund),
             velocity,
-            redshift,
             norm,
             k_window=k_window,
             line_chunks=self.line_chunks,

@@ -6,15 +6,12 @@
 # gitignore template for Jupyter Notebooks
 # website: http://jupyter.org/
 
-main.py
-_doc_notebooks/
-
 .ipynb_checkpoints
 tests/data/
 *.ipynb
-# ...but the documentation notebooks are tracked and rendered by mkdocs-jupyter.
+# ...but the documentation notebooks are tracked, and so are the pages and figures
+# scripts/render_notebooks.py writes from them (load_data.md, load_data_files/).
 !docs/**/*.ipynb
-poetry.lock
 # uv.lock is deliberately TRACKED: without it CI resolves the dependency graph fresh on
 # every run, so an upstream flax/numpyro release can turn a green branch red with no
 # local change — and there is no recorded state to bisect against.
@@ -86,21 +83,8 @@ cover/
 *.mo
 *.pot
 
-# Django stuff:
+# Logs
 *.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
-
-# Flask stuff:
-instance/
-.webassets-cache
-
-# Scrapy stuff:
-.scrapy
-
-# Sphinx documentation
-docs/_build/
 
 # PyBuilder
 .pybuilder/
@@ -125,13 +109,6 @@ target/
 # PEP 582; used by e.g. github.com/David-OConnor/pyflow
 __pypackages__/
 
-# Celery stuff
-celerybeat-schedule
-celerybeat.pid
-
-# SageMath parsed files
-*.sage.py
-
 # Environments
 .env
 .venv
@@ -148,7 +125,7 @@ venv.bak/
 # Rope project settings
 .ropeproject
 
-# mkdocs documentation
+# The built documentation
 /site
 
 # mypy
@@ -228,5 +205,4 @@ Thumbs.db
 *.db
 
 Library/
-_dev/
 # End of https://www.toptal.com/developers/gitignore/api/python,jupyternotebooks

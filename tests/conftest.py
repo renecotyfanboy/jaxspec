@@ -1,14 +1,11 @@
 # ruff: noqa: E402
 
-import chex
-
-chex.set_n_cpu_devices(n=4)
-
 import matplotlib
 
 matplotlib.use("Agg")  # headless backend — avoids the macOS _macosx segfault
 
 import matplotlib.pyplot as plt
+import numpy as np
 import numpyro
 import pytest
 
@@ -18,30 +15,26 @@ config.update("jax_enable_x64", True)
 numpyro.set_platform("cpu")
 numpyro.set_host_device_count(4)
 
-# Not collected: tests deferred past 0.5.0 (live XSPEC comparisons, pile-up) and the
-# golden-capture script.
-collect_ignore = [
-    "_deferred",
-    "golden",
-]
+import numpyro.distributions as dist
+
+from helpers import download_curated_data, no_captured_constants
+
+from jaxspec.fit import MCMCFitter
+from jaxspec.forward import Model, Observation, load_example_observations
+from jaxspec.graph import DiagonalNode, Param
+from jaxspec.model import Blackbodyrad, Diskbb, Powerlaw, Tbabs
+
+# Not collected: tests deferred past 0.5.0 (live XSPEC comparisons, pile-up).
+collect_ignore = ["_deferred"]
 
 
-def pytest_collection_modifyitems(items):
-    """Complete the fast/slow taxonomy: anything not explicitly ``slow`` is ``fast``.
-
-    Keeps the marker split exhaustive without sprinkling ``@pytest.mark.fast``
-    everywhere, and auto-classifies future tests. CI's ``-m "not slow"`` selector
-    is unaffected.
-
-    ``xspec`` tests are promoted to ``slow`` first: they shell out to a live PyXSPEC and
-    take minutes, so on a machine that *has* HEASOFT they would otherwise be pulled into
-    ``-m fast`` / ``-m "not slow"``.
-    """
-    for item in items:
-        if "xspec" in item.keywords:
-            item.add_marker(pytest.mark.slow)
-        if "slow" not in item.keywords:
-            item.add_marker(pytest.mark.fast)
+def pytest_addoption(parser):
+    """``--notebooks``: also run the notebooks of the documentation (tests/test_docs.py)."""
+    parser.addoption(
+        "--notebooks",
+        action="store_true",
+        help="run the notebooks of the documentation: they fit for real, and take hours",
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -52,28 +45,26 @@ def _close_figures():
 
 
 @pytest.fixture(scope="session")
-def observations():
-    from jaxspec.forward import load_example_observations
+def observations_by_name():
+    """The three example observations of NGC 7793 ULX-4, by name."""
+    return load_example_observations("NGC7793_ULX4_ALL")
 
-    return list(load_example_observations("NGC7793_ULX4_ALL").values())
+
+@pytest.fixture(scope="session")
+def observations(observations_by_name):
+    """The same, as a list: PN, MOS1, MOS2."""
+    return list(observations_by_name.values())
 
 
 @pytest.fixture(scope="session")
 def curated_data_dir():
     """Download the HEACIT curated multi-mission files; only the curated-data
     tests depend on this, so unrelated runs never trigger the fetch."""
-    from helpers import download_curated_data
-
     return download_curated_data()
 
 
 def source_model():
     """The reference spectral model of the fit fixtures, named "src", with its priors."""
-    import numpyro.distributions as dist
-
-    from jaxspec.model.additive import Blackbodyrad, Powerlaw
-    from jaxspec.model.multiplicative import Tbabs
-
     return (
         Tbabs(nh=dist.Uniform(0, 1))
         * (
@@ -85,8 +76,6 @@ def source_model():
 
 def joint_model(observations, source=None):
     """``source`` on every observation, through the header responses."""
-    from jaxspec.forward import Model
-
     source = source_model() if source is None else source
     model = Model()
     for obs in observations:
@@ -96,11 +85,6 @@ def joint_model(observations, source=None):
 
 def split_model(observations):
     """One source per observation, all sharing their parameters but the powerlaw norm."""
-    import numpyro.distributions as dist
-
-    from jaxspec.forward import Model
-    from jaxspec.model import Blackbodyrad, Powerlaw, Tbabs
-
     reference = source_model()
     model = Model()
     model.add(observations[0], reference)
@@ -112,11 +96,30 @@ def split_model(observations):
     return model
 
 
-def background_of(obs):
-    from jaxspec.forward import Observation
+# The four models of the end-to-end tests: one or three observations, with one source or
+# one per observation.
+CASES = pytest.mark.parametrize(
+    "n_obs, priors",
+    [(1, "shared"), (1, "split"), (3, "shared"), (3, "split")],
+    ids=["1 obs-shared", "1 obs-split", "3 obs-shared", "3 obs-split"],
+)
 
+
+def build(observations, n_obs, priors):
+    """The model of a case of `CASES`."""
+    selected = observations[:n_obs]
+    return split_model(selected) if priors == "split" else joint_model(selected)
+
+
+def background_of(obs, **kwargs):
+    """The background spectrum of ``obs``, through its response (``grouping=obs.grouping``
+    to group it alike)."""
     return Observation.from_file(
-        obs.background_file, response=obs.response, band=(0.5, 8.0), name=f"{obs.name}_bkg"
+        obs.background_file,
+        response=obs.response,
+        band=(0.5, 8.0),
+        name=f"{obs.name}_bkg",
+        **kwargs,
     )
 
 
@@ -128,12 +131,13 @@ def background_of(obs):
 # regression net for refactors.
 
 
-def _quick_fit(model, **kwargs):
-    from jaxspec.fit import MCMCFitter
-
-    return MCMCFitter(model).fit(
-        num_warmup=20, num_samples=20, num_chains=1, mcmc_kwargs={"progress_bar": False}, **kwargs
-    )
+def _quick_fit(model):
+    """A short fit, which must compile no array of the model: compiled code receives them
+    as arguments (`helpers.no_captured_constants`)."""
+    with no_captured_constants():
+        return MCMCFitter(model).fit(
+            num_warmup=20, num_samples=20, num_chains=1, mcmc_kwargs={"progress_bar": False}
+        )
 
 
 @pytest.fixture(scope="session")
@@ -151,11 +155,6 @@ def quick_joint_result(observations):
 @pytest.fixture(scope="session")
 def quick_disk_result(observations):
     """A fit whose model publishes a derived quantity (``Diskbb`` is the shipped one)."""
-    import numpyro.distributions as dist
-
-    from jaxspec.model.additive import Diskbb
-    from jaxspec.model.multiplicative import Tbabs
-
     source = (
         Tbabs(nh=dist.Uniform(0.0, 1.0))
         * Diskbb(Tin=dist.Uniform(0.1, 5.0), norm=dist.LogUniform(1e-6, 1e-2))
@@ -167,12 +166,6 @@ def quick_disk_result(observations):
 def quick_bkg_result(observations):
     """A background model in the background and source regions of PN, and a
     cross-calibration constant shared by the two MOS."""
-    import numpyro.distributions as dist
-
-    from jaxspec.forward import Model, Observation
-    from jaxspec.graph import DiagonalNode, Param
-    from jaxspec.model.additive import Powerlaw
-
     pn, mos1, mos2 = observations
     source = source_model()
     cross = DiagonalNode("MOS_cal", Param(1.0, prior=dist.Uniform(0.8, 1.2)))
@@ -187,28 +180,38 @@ def quick_bkg_result(observations):
     return _quick_fit(model)
 
 
-def _fit(model, **kwargs):
-    from jaxspec.fit import MCMCFitter
+@pytest.fixture(scope="session")
+def quick_gaussian_result(observations):
+    """PN with its counts (Poisson), and MOS1 read as a spectrum that is not counts: its
+    counts with errors √(counts + 1), a Gaussian likelihood."""
+    pn, mos1, _ = observations
+    gaussian = Observation(
+        mos1.counts,
+        mos1.channels,
+        exposure=mos1.exposure_time,
+        errors=np.sqrt(mos1.counts + 1.0),
+        grouping=mos1.grouping,
+        response=mos1.response,
+        name="MOS1_gauss",
+    )
+    return _quick_fit(joint_model([pn, gaussian]))
 
-    return MCMCFitter(model).fit(**kwargs)
+
+# --- Real fits, for the slow suites --------------------------------------------
 
 
 @pytest.fixture(scope="session")
 def get_individual_mcmc_results(observations):
-    return [_fit(joint_model([obs]), num_samples=1000) for obs in observations]
+    return [MCMCFitter(joint_model([obs])).fit(num_samples=1000) for obs in observations]
 
 
 @pytest.fixture(scope="session")
 def get_failed_mcmc_results(observations):
-    return [_fit(joint_model([obs]), num_warmup=10, num_samples=10) for obs in observations]
+    return [
+        MCMCFitter(joint_model([obs])).fit(num_warmup=10, num_samples=10) for obs in observations
+    ]
 
 
 @pytest.fixture(scope="session")
 def get_joint_mcmc_result(observations):
-    return [_fit(joint_model(observations), num_samples=1000)]
-
-
-@pytest.fixture(scope="session")
-def get_result_list(get_individual_mcmc_results, get_joint_mcmc_result):
-    names = ["PN_mcmc", "MOS1_mcmc", "MOS2_mcmc", "Joint_mcmc"]
-    return names, [*get_individual_mcmc_results, *get_joint_mcmc_result]
+    return [MCMCFitter(joint_model(observations)).fit(num_samples=1000)]

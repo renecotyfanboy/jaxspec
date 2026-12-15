@@ -1,8 +1,9 @@
 # Spectral model base
 
-A spectral model is the set of its paths: each additive component, then what applies to
-it, in the order it applies. Components are combined with `+` and `*`; each use of a
-component is one node of the graph the model is evaluated on (see
+A spectral model is described by its paths. Each path starts with an additive component,
+followed by the factors and the operators that are applied to it, in order. The
+components are combined with `+` and `*`, and the operators are applied with `@`. Each
+use of a component is a single node of the graph on which the model is evaluated (see
 [the graph engine](graph.md)).
 
 ::: jaxspec.model.spectral.SpectralModel
@@ -23,7 +24,6 @@ component is one node of the graph the model is evaluated on (see
         - integrated_continuum
         - cumulative_continuum
         - photon_flux
-        - energy_flux
       show_root_heading: true
       show_root_toc_entry: false
 
@@ -34,11 +34,11 @@ component is one node of the graph the model is evaluated on (see
       show_root_heading: true
       show_root_toc_entry: false
 
-::: jaxspec.model.abc.ConvolutionComponent
+::: jaxspec.model.abc.OperatorComponent
     options:
       members:
         - input_grid
-        - convolve
+        - transform
       show_root_heading: true
       show_root_toc_entry: false
 
@@ -53,7 +53,7 @@ component is one node of the graph the model is evaluated on (see
 
 ## Operators
 
-::: jaxspec.model.convolution
+::: jaxspec.model.operators
     options:
       members:
         - Gsmooth

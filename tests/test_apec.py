@@ -15,9 +15,20 @@ from jaxspec.model._additive import apec as _apec
 if not _apec.table_is_available():
     pytest.skip("APEC table is neither cached nor reachable", allow_module_level=True)
 
+from jaxspec.graph.space import EnergyBins
 from jaxspec.model import additive
-from jaxspec.model._additive.apec import ELEMENT_SYMBOLS, VAPEC_SYMBOLS
+from jaxspec.model._additive.apec import (
+    ELEMENT_SYMBOLS,
+    LINE_GRID_MIN_BATCHED,
+    VAPEC_SYMBOLS,
+    _interp_T,
+    apec_flux,
+    load_apec_table,
+    restricted_table,
+    suggest_line_chunks,
+)
 from jaxspec.model.additive import APEC
+from jaxspec.util.abundance import abundance_table as abundance_df
 
 ENERGY = jnp.geomspace(0.5, 10.0, 1000)
 E_LOW, E_HIGH = ENERGY[:-1], ENERGY[1:]
@@ -34,10 +45,15 @@ def _values(component, **param_values):
     return {name: p.value for name, p in component.parameters().items()} | param_values
 
 
+def _flux(component, e_low, e_high, values):
+    """The flux as a model computes it: the redshift applied to the bins."""
+    return component._photon_flux(EnergyBins(e_low, e_high, contiguous=True), values)
+
+
 def evaluate(component, e_low=E_LOW, e_high=E_HIGH, **param_values):
     """The per-bin photon flux of the component at these parameter values."""
     values = _values(component, **param_values)
-    return np.asarray(component.integrated_continuum(e_low, e_high, **values))
+    return np.asarray(_flux(component, e_low, e_high, values))
 
 
 # --- Construction & registration ----------------------------------------------
@@ -73,9 +89,6 @@ def test_invalid_arguments_raise():
         APEC(k_window="wide")
     with pytest.raises(ValueError, match="k_window"):
         APEC(k_window=0)
-    for line_chunks in (0, -3):
-        with pytest.raises(ValueError, match="line_chunks"):
-            APEC(line_chunks=line_chunks)
     with pytest.raises(TypeError, match="broadening"):
         APEC(velocity=300.0)
 
@@ -137,8 +150,6 @@ def test_zero_velocity_matches_unbroadened():
 
 def test_abundance_table_wiring():
     """Abundance parameters expressed in another solar table rescale per element."""
-    from jaxspec.util.abundance import abundance_table as abundance_df
-
     ratio = np.asarray(abundance_df["aspl"], float) / np.asarray(abundance_df["angr"], float)
 
     aspl = APEC(abundances="all", abundance_table="aspl")
@@ -156,8 +167,6 @@ def test_abundance_table_wiring():
 def test_abundance_table_fixed_mode():
     """In 'fixed' mode the rescaling composes with the single-abund mask: the 12 vapec metals
     get abund * ratio, everything else (H, He, traces) gets ratio alone."""
-    from jaxspec.util.abundance import abundance_table as abundance_df
-
     ratio = np.asarray(abundance_df["aspl"], float) / np.asarray(abundance_df["angr"], float)
     metals = {symbol for symbol in VAPEC_SYMBOLS if symbol != "He"}
 
@@ -174,8 +183,6 @@ def test_abundance_table_fixed_mode():
 
 def test_kT_clips_to_table_grid():
     """Out-of-grid kT clips the emissivity interpolation to the nearest tabulated node."""
-    from jaxspec.model._additive.apec import _interp_T, load_apec_table
-
     table = load_apec_table()
     assert_allclose(
         np.asarray(_interp_T(table["logTg"], table["g"], 500.0)), table["g"][:, -1], rtol=0
@@ -237,14 +244,12 @@ def test_traced_grid_needs_a_prepared_window():
     values = _values(component, kT=4.0)
 
     with pytest.raises(ValueError, match="k_window='auto'"):
-        jax.jit(lambda lo, hi: component.integrated_continuum(lo, hi, **values))(E_LOW, E_HIGH)
+        jax.jit(lambda lo, hi: _flux(component, lo, hi, values))(E_LOW, E_HIGH)
 
     prepared = component.prepare(E_LOW, E_HIGH)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        traced = jax.jit(lambda lo, hi: prepared.integrated_continuum(lo, hi, **values))(
-            E_LOW, E_HIGH
-        )
+        traced = jax.jit(lambda lo, hi: _flux(prepared, lo, hi, values))(E_LOW, E_HIGH)
     assert_array_equal(np.asarray(traced), evaluate(component, kT=4.0))
 
 
@@ -268,15 +273,13 @@ def test_energy_band_restriction():
     banded_component = APEC(broadening=True, energy_band=(2.0, 10.0), k_window=64)
     banded = evaluate(banded_component, e_low, e_high, kT=6.0, velocity=200.0, norm=1e-3)
 
-    from jaxspec.model._additive.apec import load_apec_table
-
     full_table = load_apec_table()
     assert banded_component.tables["E0"].size < full_table["E0"].size
     assert banded_component.tables["E_ref_edges"].size < full_table["E_ref_edges"].size
     assert_allclose(banded, full, rtol=1e-4, atol=full.max() * 1e-7)
 
 
-@pytest.mark.parametrize("line_chunks", [1, 2, 3, 8, 16])
+@pytest.mark.parametrize("line_chunks", [2, 3, 8, 16])
 def test_line_chunks_leave_the_flux_untouched(line_chunks):
     """Line batching changes flux only at the float32 accumulation floor."""
     values = dict(kT=4.0, velocity=300.0, redshift=0.05, norm=1e-3)
@@ -288,29 +291,24 @@ def test_line_chunks_leave_the_flux_untouched(line_chunks):
     assert_allclose(batched, reference, rtol=0, atol=reference.max() * 1e-6)
 
 
-@pytest.mark.parametrize("line_chunks", [2, 3, 8])
-def test_line_chunks_are_exact_under_jit(line_chunks):
+def test_line_chunks_are_exact_under_jit():
     """Line batching preserves JIT-compiled flux."""
 
     def flux(chunks):
         component = APEC(broadening=True, energy_band=(0.5, 10.0), line_chunks=chunks)
         prepared = component.prepare(E_LOW, E_HIGH)
         values = _values(component, kT=4.0, velocity=300.0, redshift=0.05, norm=1e-3)
-        return np.asarray(
-            jax.jit(lambda lo, hi: prepared.integrated_continuum(lo, hi, **values))(E_LOW, E_HIGH)
-        )
+        return np.asarray(jax.jit(lambda lo, hi: _flux(prepared, lo, hi, values))(E_LOW, E_HIGH))
 
-    assert_array_equal(flux(line_chunks), flux(1))
+    assert_array_equal(flux(3), flux(1))
 
 
 def test_line_chunks_leave_the_gradient_untouched():
     """Line batching preserves gradients."""
-    from jaxspec.model._additive.apec import apec_flux, restricted_table
-
     static = restricted_table(0.5, 10.0)
 
     def grad_of(line_chunks):
-        def total(kT, abund_vec, sigma_v, z, norm):
+        def total(kT, abund_vec, sigma_v, norm):
             return jnp.sum(
                 apec_flux(
                     E_LOW,
@@ -318,7 +316,6 @@ def test_line_chunks_leave_the_gradient_untouched():
                     kT,
                     abund_vec,
                     sigma_v,
-                    z,
                     norm,
                     k_window=128,
                     line_chunks=line_chunks,
@@ -326,27 +323,21 @@ def test_line_chunks_leave_the_gradient_untouched():
                 )
             )
 
-        return jax.jit(jax.grad(total, argnums=(0, 1, 2, 3, 4)))
+        return jax.jit(jax.grad(total, argnums=(0, 1, 2, 3)))
 
     args = (
         jnp.asarray(4.0),
         jnp.ones(30),
         jnp.asarray(300.0),
-        jnp.asarray(0.05),
         jnp.asarray(1e-3),
     )
-    reference = grad_of(1)(*args)
-
-    for line_chunks in (2, 3, 8):
-        for got, expected in zip(grad_of(line_chunks)(*args), reference):
-            got, expected = np.asarray(got), np.asarray(expected)
-            assert_allclose(got, expected, rtol=0, atol=np.abs(expected).max() * 1e-6)
+    for got, expected in zip(grad_of(3)(*args), grad_of(1)(*args)):
+        got, expected = np.asarray(got), np.asarray(expected)
+        assert_allclose(got, expected, rtol=0, atol=np.abs(expected).max() * 1e-6)
 
 
 def test_suggest_line_chunks_leaves_small_grids_alone():
     """Automatic batching leaves small grids intact."""
-    from jaxspec.model._additive.apec import LINE_GRID_MIN_BATCHED, suggest_line_chunks
-
     assert suggest_line_chunks(500, 32) == 1
     assert suggest_line_chunks(LINE_GRID_MIN_BATCHED, 1) == 1
     assert suggest_line_chunks(2 * LINE_GRID_MIN_BATCHED, 1) > 1

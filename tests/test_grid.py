@@ -5,6 +5,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from helpers import through
+
 from jaxspec.graph.node import Reprojection
 from jaxspec.graph.space import Channels, EnergyGrid, LogGrid, log_grid, redistribute
 
@@ -75,7 +77,7 @@ def test_a_reprojection_preserves_the_integral():
     target = EnergyGrid.from_edges(edges[10:190:5])  # coarser bins on source edges
     flux = jnp.asarray(np.random.default_rng(0).uniform(size=200))
 
-    moved = Reprojection(source, target).f(flux)
+    moved = through(Reprojection(source, target), flux)
 
     np.testing.assert_allclose(
         np.asarray(moved), np.asarray(flux[10:185]).reshape(-1, 5).sum(axis=1), rtol=1e-10
@@ -104,7 +106,7 @@ def test_a_reprojection_is_the_overlap_of_the_bins():
     )
     expected = overlap / (source.e_high - source.e_low) @ flux
     np.testing.assert_allclose(
-        Reprojection(source, target).f(jnp.asarray(flux)), expected, rtol=1e-12
+        through(Reprojection(source, target), jnp.asarray(flux)), expected, rtol=1e-12
     )
 
 
@@ -113,8 +115,8 @@ def test_a_reprojection_leaves_the_gaps_of_the_source_empty():
     target = EnergyGrid.from_edges(np.arange(1.0, 4.01, 0.5))
     reprojection = Reprojection(source, target)
 
-    moved = reprojection.f(jnp.ones(4))
-    gradient = jax.grad(lambda flux: reprojection.f(flux).sum())(jnp.ones(4))
+    moved = through(reprojection, jnp.ones(4))
+    gradient = jax.grad(lambda flux: through(reprojection, flux).sum())(jnp.ones(4))
 
     np.testing.assert_allclose(np.asarray(moved), [1, 1, 0, 0, 1, 1], atol=1e-15)
     np.testing.assert_array_equal(np.asarray(gradient), np.ones(4))

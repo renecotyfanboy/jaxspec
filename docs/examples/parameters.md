@@ -1,12 +1,12 @@
 # Setting the parameters
 
-Every parameter of a model is either **free**, with a prior, or **fixed**, at a value.
-This page shows how to set them, how to share them between observations, and how to go
-further with your own NumPyro model.
+Every parameter of a model is either **free**, in which case it has a prior, or **fixed**
+to a value. This page shows how to set the parameters, how to share them between
+observations, and how to write your own NumPyro model when you need more flexibility.
 
 ## At construction
 
-The simplest is to set each parameter when its component is created:
+The simplest way is to set each parameter when you create its component.
 
 ```python
 import numpyro.distributions as dist
@@ -21,17 +21,20 @@ src = (
 ).named("src")
 ```
 
-1. A number fixes the parameter.
-2. A distribution makes it free, with this prior.
+1. If you give a number, the parameter is fixed to this value.
+2. If you give a distribution, the parameter is free and this distribution is its prior.
 
-A parameter left out keeps its default value, and a fit refuses to start until it is
-given a prior or a value: the error lists the parameters to set.
+If you do not set a parameter, it keeps its default value. This default value can be used
+to evaluate the model, but not to fit it. Every parameter must be given either a prior or
+a value before a fit. Otherwise, the fit does not start and the error lists the
+parameters that remain to be set.
 
 ## Setting them later
 
 Once the model is built, `model.parameters` lists every parameter by name, with its prior
-or its value. `model.set_parameters` changes them, by name or with `*` patterns: a
-distribution makes a parameter free, a number or an array fixes it.
+or its value. You can change them with `model.set_parameters`, which takes a dictionary.
+Its keys are parameter names, or patterns with `*` to select several parameters at once.
+As before, a distribution makes the parameter free, while a number or an array fixes it.
 
 ```python
 from jaxspec.forward import Model, load_example_observations
@@ -48,7 +51,7 @@ model.set_parameters({
 model.parameters
 ```
 
-1. Fixes every parameter of the black body at 1.
+1. This pattern fixes every parameter of the black body to 1.
 
 ```
 {'src.powerlaw_1.alpha': Param(1.7, Uniform(low=0, high=5)),
@@ -58,27 +61,33 @@ model.parameters
  'src.blackbodyrad_1.norm': Param(1.0, fixed)}
 ```
 
-A component sets its own parameters the same way, by their local names:
-`src.tbabs_1.set_parameters({"nh": dist.Uniform(0, 1)})`. Either way the change is made
-in place, on the parameter itself: every model built on this component sees it. A fit
-notes the parameters as they were when it ran, so its result does not change if you set
-them again afterwards.
+You can also set the parameters of a single component with its own `set_parameters`
+method. In this case, the keys are the names of the parameters inside the component:
+`src.tbabs_1.set_parameters({"nh": dist.Uniform(0, 1)})`. In both cases, the parameter
+itself is modified in place. As a result, the change applies to every model built with
+this component.
+
+Note that a fit stores the state of the parameters at the time it is run. Its result is
+therefore not modified if you set the parameters again afterwards.
 
 ## Sharing parameters
 
-A model added to several observations has the same parameters for all of them. To
-share only some of them, give the parameter of one component to another:
+When you add the same model to several observations, these observations share all its
+parameters. If you want to share only some of the parameters, you can give the parameter
+of one component to another component.
 
 ```python
 sky = (Tbabs(nh=src.tbabs_1.nh) * Powerlaw(norm=dist.LogUniform(1e-5, 1e-2))).named("sky")
 ```
 
-`sky` has the absorption of `src`: one parameter, fitted once, and named after the first
-model added with it.
+Here, `sky` uses the absorption column of `src`. There is a single parameter for both
+models, and it is fitted only once. This parameter takes its name from the first of these
+models that is added to the forward model.
 
-This is how parameters that differ between observations are set: one model per
-observation, sharing everything else. Here, the normalisation of the power law is free
-for each camera, and the other parameters are common:
+You can use this to let a parameter vary between observations. To do so, build one model
+per observation, and share all the other parameters between these models. In the
+following example, each camera has its own normalisation for the power law, and all the
+other parameters are common.
 
 ```python
 model = Model()
@@ -93,22 +102,25 @@ for name, obs in observations.items():
     model.add(obs, source)
 ```
 
-The parameters are then `src_PN.powerlaw_1.norm`, `src_MOS1.powerlaw_1.norm`,
-`src_MOS2.powerlaw_1.norm`, and the shared ones. As `src` is not in the model, these are
-named after the first of these models: `src_PN.tbabs_1.nh`, `src_PN.powerlaw_1.alpha`,
-and so on.
+The model now has three power-law normalisations: `src_PN.powerlaw_1.norm`,
+`src_MOS1.powerlaw_1.norm` and `src_MOS2.powerlaw_1.norm`. The shared parameters come from
+`src`, but `src` itself is not in the forward model. They are therefore named after the
+first model that uses them: `src_PN.tbabs_1.nh`, `src_PN.powerlaw_1.alpha`, and so on.
 
 ## Parameter names
 
-The names of `model.parameters` are the names of the posterior samples:
+The names listed in `model.parameters` are also the names of the posterior samples. After
+a fit, `result.inference_data.posterior["src_MOS1.powerlaw_1.norm"]` contains the
+posterior draws of the following parameter:
 
 ```python
-result.inference_data.posterior["src_MOS1.powerlaw_1.norm"]
+model.parameters["src_MOS1.powerlaw_1.norm"]
 ```
 
-A parameter of another node of the model is named after the node and its argument. A
-free cross-normalisation, a factor on the effective area of one camera, is a node of its
-instrument with a free parameter, `MOS1_area.factor` here:
+The parameters of the other nodes of the graph are named `<node>.<argument>`. For
+instance, a cross-normalisation is a free factor applied to the effective area of one
+camera. It is added as a node in the instrument of this camera, and its parameter is named
+`MOS1_area.factor` in the following example.
 
 ```python
 from jaxspec.forward import AreaFactor
@@ -119,10 +131,11 @@ model.add(mos1, src, instrument=(AreaFactor("MOS1_area", dist.Uniform(0.8, 1.2))
 
 ## Your own NumPyro model
 
-Anything else, such as hierarchical or correlated priors, can be written as a NumPyro
-model. It samples the parameters, computes the expected counts with
-[`model.forward`][jaxspec.forward.model.Model.forward], and declares the observed
-counts. For instance, cross-normalisations drawn around a common mean:
+For more complex cases, such as hierarchical or correlated priors, you can write your own
+NumPyro model. This function has to sample the parameters, compute the expected counts
+with [`model.forward`][jaxspec.forward.model.Model.forward], and declare the observed
+counts. In the following example, the cross-normalisations of the two MOS cameras are
+drawn around a common mean.
 
 ```python
 import numpyro
@@ -162,14 +175,30 @@ def hierarchical(arrays, observed=True):
 result = MCMCFitter(model, numpyro_model=hierarchical).fit()
 ```
 
-1. The function samples the factors, so they are free in the model. Their prior here is
-   not used.
+1. The NumPyro model below samples these factors, so they are free parameters of the fit.
+   The prior given here is not used.
 
-The function receives the arrays of the model (responses, observed counts), which it
-passes to `model.forward`. Parameters it does not sample keep their value, here the
-fixed absorption.
+A NumPyro model given to a fitter must follow a few rules, because the fit and its result
+rely on them:
 
-Each value given to `model.forward` must be a site named after its parameter: sampled
-under that name, as here, or recorded with `numpyro.deterministic(name, value)` when the
-function computes it. The result of the fit reads the parameters from these sites, for
-its fluxes and plots. The fitter fits `model` as it is when `fit()` runs.
+- Its signature is `(arrays, observed=True)`. `arrays` contains the arrays of the model
+  (responses, observed counts) and must be passed to `model.forward`. `observed` is a flag
+  that is described below.
+- Each value given to `model.forward` must be a NumPyro site named after its parameter.
+  This site is either sampled under this name, as in the example, or recorded with
+  `numpyro.deterministic(name, value)` when the function computes the value. The result
+  reads the parameters from these sites to compute its fluxes and plots. The parameters
+  that the function does not sample keep their value, such as the fixed absorption here.
+- Each observation (or lot) must have a site named `observed.<name>`, which follows the
+  distribution of its counts. This distribution is Poisson for an observation made of
+  counts. For an observation that was read with errors, use the distribution returned by
+  `model.observations[name].likelihood(counts, arrays["errors"][name])`.
+- This site must be conditioned on `arrays["data"][name]` when `observed` is true, and
+  left unconditioned otherwise. The fitter uses the unconditioned site to draw the
+  predictive counts, and computes the log-likelihood of the result on
+  `arrays["data"][name]`.
+- You can add other observed sites, such as an external measurement or a
+  `numpyro.factor`. They are taken into account in the fit. However, they are not part of
+  the log-likelihood of an observation, and they are not variables of the posterior.
+
+Finally, note that the fitter uses the state of `model` at the time `fit()` is called.

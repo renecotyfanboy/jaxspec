@@ -12,8 +12,6 @@ repos:
       - id: debug-statements
       - id: detect-private-key
       - id: check-yaml
-        args:
-          - --unsafe
       - id: trailing-whitespace
         exclude: \.(fits|pha|arf|rmf)$  # Exclude .fits, .pha, .arf, .rmf files
   - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -22,15 +20,5 @@ repos:
     hooks:
       - id: ruff
         args: ["--fix", "--output-format=full"]
-        exclude: ^docs/|\.(fits|pha|arf|rmf)$  # Exclude docs and .fits, .pha, .arf, .rmf files
+        exclude: ^docs/  # the notebooks of the documentation
       - id: ruff-format
-        exclude: \.(fits|pha|arf|rmf)$  # Exclude .fits, .pha, .arf, .rmf files
-
-#  - repo: local
-#    hooks:
-#      - id: tests
-#        name: tests
-#        language: system
-#        types: [python]
-#        pass_filenames: false
-#        entry: poetry run pytest

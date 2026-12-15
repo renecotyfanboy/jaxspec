@@ -11,9 +11,10 @@ import numpyro.distributions as dist
 import pytest
 import scipy.sparse
 
-from helpers import assert_no_captured_constants
+from helpers import no_captured_constants
 
-from jaxspec.forward import ARF, RMF, Channels, EnergyGrid, Instrument, Model, Observation
+from jaxspec.forward import ARF, RMF, Instrument, Model, Observation
+from jaxspec.graph import Channels, EnergyGrid
 from jaxspec.model.abc import AdditiveComponent
 from jaxspec.model.additive import Blackbodyrad, Powerlaw
 from jaxspec.model.instrument import (
@@ -25,7 +26,7 @@ from jaxspec.model.instrument import (
 )
 from jaxspec.model.node import Param, param
 
-#: The uniform response, spectrum and 0.4 counts of ``tests/golden/capture_pileup.py``.
+#: The uniform response, spectrum and 0.4 counts of ``tests/_deferred/golden/capture_pileup.py``.
 GOLDEN = np.load(Path(__file__).parent / "golden" / "pileup.npz")
 E_LOW, E_HIGH, AREA = GOLDEN["e_low"], GOLDEN["e_high"], GOLDEN["area"]
 MATRIX = GOLDEN["redistribution"]
@@ -176,7 +177,8 @@ def test_the_arrays_of_an_effect_are_arguments():
     model = Model()
     model.add(obs, Powerlaw(alpha=1.5, norm=1e-2).named("src"), instrument)
 
-    assert_no_captured_constants(model)
+    with no_captured_constants():
+        model.forward()
     reference = Model()
     reference.add(obs, Powerlaw(alpha=1.5, norm=1e-2).named("src"), synthetic()[0])
     np.testing.assert_allclose(model.forward()["obs"], reference.forward()["obs"], rtol=1e-12)

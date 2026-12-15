@@ -7,291 +7,209 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.5.0] — unreleased
 
-Another **breaking** release: the forward model becomes an explicit graph of nodes, and
-Flax NNX, xarray (outside ArviZ) and `sparse` are gone. There is no compatibility layer;
-[`docs/migration-0.5.md`](docs/migration-0.5.md) maps every 0.4 name to its replacement.
+This is another **breaking** release. The forward model is now an explicit graph of nodes,
+and the components are Equinox modules instead of Flax NNX modules. There is no
+compatibility layer: [Migrating to 0.5](docs/migration-0.5.md) shows the main changes to
+make in your code.
 
 ### Added
 
-- `Observation.in_energies` and `Observation.out_energies`, the bounds of the energy bins
-  of the response and of the kept groups, as the 0.4 `ObsConfiguration` gave them.
-- `Model.to_mermaid()` draws the spectral models with their components and the
-  instruments with their effects, and a model displayed in JupyterLab draws its graph.
-- The evaluation shares work across paths. Spectral models of the same structure are
-  evaluated in one vectorised call, and observations grouped alike through the same
-  response are folded in a single matrix product. On 99 pulses of 4U 1538-52, a gradient
-  of the posterior is about 6 times faster and the response is stored once. The sources
-  that reach one observation through the same response (a source and its backgrounds)
-  are summed before it, in one matrix-vector product: on the XRISM/Resolve spectrum of
-  Abell 85, with its two backgrounds, a gradient is 3 times faster.
-- `Observation.from_file(grouping=...)` groups a spectrum like another one, and
-  `example_files("4U1538_52_PULSES")` gives the 99 EPIC-pn pulse spectra of 4U 1538-52.
-- An "Example analysis" section in the documentation: the pulse by pulse spectroscopy of
-  4U 1538-52, the joint fit of the three EPIC cameras on NGC 7793 ULX-4, with a
-  calibration of the MOS cameras against the pn that changes with energy and a choice
-  between four continua by their expected log predictive density (NUTS) and their
-  evidence (nested sampling), and the XRISM/Resolve spectrum of Abell 85, with the
-  non-X-ray background model of the XRISM team and the astrophysical background.
-  `example_files("A85_RESOLVE")` gives its spectrum and responses, compressed to a few
-  megabytes.
-- Plots in `jaxspec.plot` that draw into the axes you give them:
-  `plot_counts(obs)` for the data, `plot_model(obs, counts)` for the counts of a model,
-  one spectrum or draws of them (their mean and credible bands), `plot_residuals(obs,
-  counts)` in σ or as a ratio, and `plot_ppc(result, name, ax=...)`, the posterior
-  predictive of one observation, with the components and backgrounds named as you ask
-  (`components={"src.diskbb_1": "Cool disk"}`, same labels summed). The example
-  analyses use them.
+- Every additive and multiplicative component takes a `redshift` argument, e.g.
+  `Powerlaw(redshift=z)` or `Tbabs(redshift=z)`, with the convention of the redshifted
+  models of XSPEC. A `Param` given to several components is a single redshift.
+- `Gauss` and `Lorentz` describe a line in energy (`El`, in keV), in wavelength (`lambdal`,
+  in Å) or in frequency (`nul`, in Hz). The width of the line is `sigma`, in the unit of the
+  position, or `velocity`, in km/s.
+- Operators, which move flux from one energy to another: `Gsmooth` and `Zashift`, as the
+  XSPEC models `gsmooth` and `zashift`, and `Vbroad`, a velocity broadening. An operator
+  applies with `@` to the expression on its right, e.g. `Tbabs() * Vbroad() @ Gauss()`. Your
+  own operators inherit from `OperatorComponent`.
+- Lots. `model.lot(observations, name=...)` fits with a single model several observations
+  that share a grouping and a redistribution matrix, such as a time series or an image.
+  `lot.each(prior)` gives a parameter one value per observation, and `lot[7]` returns an
+  observation of the lot. The backgrounds of a lot are a lot along it (`along=lot`) or a
+  single observation.
+- A Gaussian likelihood, for spectra that are not counts, such as pulsed spectra.
+  `Observation.from_file(path, likelihood="gaussian")` uses the `STAT_ERR` column of the
+  file. Counts and spectra with errors can be fitted together.
+- `obs.background()` reads the background file named in the header of an observation, or the
+  file you give, and gives it the response and the groups of the observation.
+- `load_responses(rmf, arf)` reads a response file with several matrices, such as the
+  extra-large response of XRISM/Resolve. With `model.add(..., label=...)`, a source reaches
+  an observation through each matrix.
+- `Observation.from_file(grouping=...)` groups a spectrum like another one.
+- `OGIPWarning`, in `jaxspec.data`. A file that departs from the OGIP standards but can
+  still be read raises this warning, which states the assumption. [Reading OGIP
+  files](docs/dev/ogip-input-validation.md) lists every case next to the behaviour of XSPEC.
+- Results are read by giving the object they concern: `result.predictive.of(obs)`,
+  `result.predictive.of(lot[7])` or `result.posterior.of(param)`. `.total()` sums them over
+  the observations.
+- `FitResult.flux` and `FitResult.luminosity` take a `model=` argument, which is any
+  expression of the components of the fit. For instance, `result.luminosity(0.3, 10,
+  redshift=z, model=disk_1 + disk_2)` gives the unabsorbed luminosity of two components.
+  `luminosity` also accepts a parameter of the fit as `redshift=`.
+- Plot functions in `jaxspec.plot`, which draw into the axes you give them: `plot_counts`,
+  `plot_model`, `plot_residuals` and `plot_ppc`.
+- `Model.to_mermaid()` draws the graph of the model. In JupyterLab, a `Model` displays its
+  graph.
+- Objects are displayed with treescope. The counts, the effective area and the
+  redistribution matrix are interactive figures.
+- Example analyses in the documentation: the pulse-by-pulse spectroscopy of 4U 1538-52, the
+  three EPIC cameras on NGC 7793 ULX-4, and the XRISM/Resolve spectrum of the Perseus
+  cluster. Pages for developers describe the graph engine.
 
 ### Changed
 
-- The fit is described as a graph: `jaxspec.forward.Model` holds the paths from the
-  spectral models to the observations (`model.add(obs, src)`, or node by node with
-  `model.add_path`). Energy grids, responses, exposures and observations are all nodes.
-  `BayesianModel`, `ForwardModel`, `ObsConfiguration`, the 0.4 `Instrument` and the
-  xarray datasets are removed.
-- A response is an `Instrument` node (`obs.response`, `load_response`): an energy grid,
-  an ARF, an RMF and the effects that alter them. `InstrumentModel`, `GainModel` and
-  `ShiftModel` become effects of an instrument, `Instrument(obs.response, ConstantGain(...),
-  ConstantShift(...))`; an `InstrumentEffect` of your own redefines one or more steps of
-  the response (`shift`, `gain`, `rate`, `redistribution`, `channels`).
-- Parameters are set on the components (a distribution makes a parameter free, a number
-  fixes it, another component's parameter shares it) or later in `model.parameters`
-  (`set_priors`, `fix`, `link`, `share`). The prior dictionary, its `[*]` / `[obs]`
-  scopes, `TiedParameter`, callable priors, `dict_prior` and `joint_prior_factory` are
-  removed; `link`, shared parameters, one model per observation and a user NumPyro model
-  (`MCMCFitter(model, numpyro_model=...)`) replace them.
+- The fit is described as a graph. A `jaxspec.forward.Model` holds the paths from the
+  spectral models to the observations, which you add with `model.add(obs, src)`.
+  `BayesianModel`, `ForwardModel`, `ObsConfiguration` and the 0.4 `Instrument` are removed.
+- A response is a `Response(arf, rmf)` (`obs.response`, `load_response`). The effects of an
+  instrument are nodes placed before its response: `AreaFactor` (cross-normalisation),
+  `AreaTilt` and `EnergyShift`. You give them with `model.add(obs, src, instrument=(...))`.
+  They replace `InstrumentModel`, `GainModel` and `ShiftModel`.
+- Components are Equinox modules instead of Flax NNX modules. A component declares each
+  parameter as a field with `param(default)`, and its methods receive the values of the
+  parameters as keyword arguments. jaxspec depends on Equinox and treescope instead of Flax.
+- Parameters are set on the components: a distribution makes a parameter free, a number
+  fixes it, and the parameter of another component shares it. `set_parameters` sets them
+  later, by name or with a `*` pattern. The prior dictionary, `TiedParameter` and
+  `joint_prior_factory` are removed. Your own NumPyro model replaces them:
+  `MCMCFitter(model, numpyro_model=...)`.
 - Names come from the objects: `spectrum.powerlaw_1.alpha` becomes
-  `<model>.powerlaw_1.alpha`, the parameters of an instrument's effects are named after
-  the instrument, and parameters no longer carry an observation axis.
-- `jaxspec.analysis` is split in two: `FitResult` moves to `jaxspec.result`, and the
-  plots to `jaxspec.plot`, `plot_corner_comparison` (from `jaxspec.analysis.compare`)
-  included. `plot_corner(result)` there draws what `FitResult.plot_corner()` does.
-- Backgrounds are observations: `model.add_background(obs, bkg, mode)` with `"fixed"`
-  (was `SubtractedBackground`), `None` (was `BackgroundWithError`) or `"own"`, where the
-  background has its own model, response, exposure and grouping.
-- One object is one set of parameters: a component used on several observations shares
-  its parameters (0.4 cloned it per observation).
-- `fakeit(model, values)` replaces `fakeit_for_multiple_parameters` and returns one array
-  per observation; missing parameters take their initial value.
-- A fixed parameter is fixed everywhere: `forward`, `fakeit`, `log_likelihood` and
-  `log_posterior_prob` raise when given another value for it (change it with
-  `model.parameters.fix(name, value=...)`, or give it a prior). A spectral model on its
-  own still takes any value in `photon_flux`, `energy_flux` and
-  `integrated_flux(params=...)` (e.g. for `Tbabs(nh=0.1)`).
-- `add_background(obs, bkg, None)` gives the latent counts a weak exponential prior of
-  mean counts + 1, instead of `Gamma(counts + 1, 1)`, which used the measured background
-  counts twice: background uncertainties are about √2 wider than in 0.4.
-- `FitResult.luminosity` integrates an observer-frame band as given (0.4 shifted it by
-  1+z); `observer_frame=False` takes a band in the source frame, divided by 1+z, as
-  XSPEC `lumin`.
-- Registered fluxes and luminosities are named after their band edges written with `:g`
-  (`derived.src.photon_flux_0.5_2`, was `..._0.5_2.0`); registering a different quantity
-  (band, unit, and for a luminosity frame, redshift or cosmology) under a name already
-  taken raises.
-- `FitResult.input_parameters` is recomputed at each access, raises for a free parameter
-  missing from the posterior, and computes linked parameters from the draws. With
-  `numpyro_model=...`, every value given to `model.forward` must be a site named after its
-  parameter (sampled or `numpyro.deterministic`), and the fitter fits the model as it is
-  when `fit()` runs.
-- `NSFitter` without jaxns raises numpyro's `ImportError` when `fit()` starts rather than
-  at construction.
-- A model on its own energy grid shares the response product with the other paths into
-  its observation; the 1e-6 floor on expected counts applies to their sum.
-- `DataPHA` takes `(counts, exposure, grouping, quality, backscal, areascal, net)` and
-  keeps its counts as floats; `net` replaces `flags`. `DataARF` keeps only `specresp`.
+  `<model>.powerlaw_1.alpha`. Parameters no longer have an observation axis, and a component
+  used on several observations shares its parameters.
+- Backgrounds are observations, with their own response, exposure and grouping.
+  `add_background(obs, bkg)` replaces `SubtractedBackground`, `add_background(obs, bkg,
+  prior)` replaces `BackgroundWithError`, and `add_background(obs, bkg, model)` fits a model
+  to both regions. Free background counts take the prior you give, while 0.4 used
+  `Gamma(counts + 1, 1)`.
+- ArviZ 1 and Python 3.12 to 3.14. `FitResult.inference_data` is an xarray `DataTree`, with
+  the same groups and variables as before.
+- `FitResult` moves to `jaxspec.result`, and the plots move to `jaxspec.plot`.
+  `FitResult.c_stat` becomes `FitResult.statistic`, which gives the C-statistic for counts
+  and the χ² for a spectrum with errors.
+- `FitResult.flux(e_min, e_max, unit)` replaces `photon_flux` and `energy_flux`.
+  `FitResult.luminosity` takes a band in the source frame, as the `lumin` command of XSPEC,
+  and `frame="observer"` integrates the band as given. A `distance` is the luminosity
+  distance of a nearby source. Registered quantities are named after their model, e.g.
+  `derived.src.photon_flux_0.5_2`.
+- With your own NumPyro model, every value given to `model.forward` must be a site named
+  after its parameter.
+- `FitResult.converged` uses the criterion of each fitter: R̂ for MCMC, a flat loss for VI,
+  and the termination of jaxns for NS.
+- `FitResult.plot_ppc`: `plot_components` and `plot_background` become `components` and
+  `background`, and the style arguments are removed: set them on the returned figures. The y
+  axis shows counts per second and per keV by default. The residuals are in σ of the
+  posterior predictive counts, or a ratio. The plots no longer call `plt.show()`.
+- `fakeit(model, values)` replaces `fakeit_for_multiple_parameters`.
+- `DataPHA`, `DataARF` and `DataRMF` become `OGIP_PHA`, `OGIP_ARF` and `OGIP_RMF`. The
+  readers accept a `RATE` column and a NET spectrum. A background takes the quality of its
+  source, as in XSPEC.
 - Numbers that differ from 0.4 on purpose:
-    - `Zedge` follows XSPEC (xszedg.f), $\exp(-D\,(E(1+z)/E_c)^{-3})$ from the redshifted
-      edge up; 0.4 absorbed more and more above the edge and ignored z in the threshold.
-    - `Lorentz` and `Zgauss` are integrated exactly in each bin, so a line narrower than
-      the bins no longer loses its flux.
-    - `Pileup` loses the events piled up above the top of the response grid; 0.4 wrapped
-      them around to the lowest energies (up to 1e-3 of the counts, more for hard
-      sources). A grid whose start is a rounded multiple of the bin width (EPIC-MOS) no
-      longer puts piled events one bin too low.
-    - `Phabs` and `Wabs` extrapolate their cross-sections in log-log outside 0.1-20 keV,
-      like `Tbabs`, instead of no absorption above 20 keV and total absorption below
-      0.1 keV.
-    - `NSatmos` interpolates its table in log T and log g as XSPEC does (0.4 differed by
-      up to 8 %), and gives zero flux outside the energies of its table instead of NaN.
-- A spectral model is computed as it is written: each component once, then one operation
-  per `+` and `*` (`Tbabs() * (a + b)` is one sum and one product; each branch was
-  multiplied on its own). Fluxes of models with a factor on a sum, or several factors in
-  a row, change by rounding (a few units in the last place).
-  `SpectralModel.flux(..., without=("tbabs_1",))` leaves multiplicative components out,
-  for the flux before absorption.
-- The fixed steps of each path are fused into one matrix, built once on the host; the
-  arrays of the model are passed to compiled functions as arguments (`model.arrays`).
-- `prior_predictive_coverage` moves to `jaxspec.plot.prior_predictive_coverage(model)`.
-- With a user energy grid, a `ConstantShift` shifts the model before it is resampled
-  (changes the expected counts by up to a few 0.1 %).
-- `PileupModel` becomes the effect `Pileup`, which acts on everything entering its
-  instrument. Per branch, each branch receives its share of the piled-up spectrum (0.4
-  piled up each branch alone), and a gain applies before the pile-up (0.4 applied it
-  after).
-- `FitResult.plot_ppc` draws each observation with `plot_ppc`: `plot_components` and
-  `plot_background` become `components` and `background`; `alpha_envelope`, `style`,
-  `title`, `figsize` and `x_lims` are gone (set them on the returned figures). The y axis
-  shows counts per second and per keV by default (`y_type="countrate_density"`, new), the
-  residuals are in σ of the posterior predictive counts or a ratio (`residuals="ratio"`),
-  `step=True` draws the data as a step line for spectra of thousands of channels, and
-  the components show the posterior of their expected counts rather than Poisson draws.
-  The plots no longer call `plt.show()`, and `prior_predictive_coverage` returns its
-  figures.
-- Objects are displayed with treescope; the graph is a networkx `MultiDiGraph`. The
-  counts of an observation, the effective area and the redistribution matrix are drawn
-  under their field as interactive treescope figures: zoom in, and hover or click a cell
-  for its value and its energies.
+    - A multiplicative factor is averaged over a bin by its mean in energy. 0.4 gave 1.04
+      for a constant factor of 1 on a bin from 1 to 2 keV, so every absorbed flux changes
+      slightly.
+    - `Edge` follows the formula of XSPEC.
+    - Lines are integrated exactly in each bin, and `Lorentz` is normalised over E > 0, as
+      `Gauss`. A redshifted line contains `norm / (1 + z)` photons, as the `zgauss` of XSPEC
+      12.14.1, instead of `norm / (1 + z)**2`.
+    - `Phabs` and `Wabs` extrapolate their cross-sections outside 0.1–20 keV, as `Tbabs`
+      does.
+    - `NSatmos` interpolates its table as XSPEC does. 0.4 differed by up to 8 %.
+    - An `EnergyShift` moves the flux computed on the grid of the source, so a feature
+      narrower than one bin of this grid moves by whole bins.
+- Evaluations are faster. The fixed steps of each path are fused into one matrix built once,
+  and the sources that reach one observation through the same response are summed before it.
+- The documentation is built with [Zensical](https://zensical.org).
 
 ### Fixed
 
-- `VIFitter` draws the posterior of the guide with `sample_posterior`, so a Laplace guide
-  keeps its covariance instead of collapsing onto the MAP.
-- The quality-filtered grouping is used everywhere (it was not for the background).
-- `DataPHA.from_file` reads the `GROUPING` and `QUALITY` columns even when the file also
-  has a `= 0` keyword, as Sherpa and XSPEC do: the bad channels of the NGC 7793 ULX-4
-  example spectra, flagged in the column only, were read as good.
-- The OGIP readers follow the standard more closely (the fixes of #285 and #296 to the 0.4
-  readers, ported): `F_CHAN` numbers channels as `EBOUNDS` does (channels not starting at
-  0, or not contiguous, were shifted; `TLMIN` is no longer needed), a group naming a
-  channel absent from `EBOUNDS` and a file with several `MATRIX` extensions are refused,
-  energies in eV and areas in m² are converted, a response that includes the area
-  (`HDUCLAS3 = 'FULL'`, or a matrix in units of area) refuses an ARF on top of it, the ARF
-  must have the energy bins of the RMF, a spectrum with `STAT_ERR` or `POISSERR = F` is
-  read with a warning (the likelihood ignores the errors), the exposure must be positive,
-  and the files a header names are found by their exact name or its `.gz`, not by a backup
-  sharing their prefix, an absolute name kept as is.
-- `SpectralModel.to_mermaid()` draws `+` and `×` instead of `**+**` and `**x**`, with
-  stable node ids.
-- The mermaid diagrams of the documentation render on the notebook pages, and on every
-  page after one (require.js, loaded for the notebooks, stopped mermaid from starting).
-- The documentation typesets its equations once MathJax is ready, without the
-  `MathJax.typesetPromise is not a function` error of the first page.
-
-- The residuals of `plot_ppc` were divided by the 16-84 % width of the posterior
-  predictive counts, twice their standard deviation: they showed half their size. The
-  error bars of the data were √2 too large (quantiles of a negative binomial); they are
-  the 1σ Poisson interval of Garwood (1936). With `min_counts` or `grouping`, a photon
-  flux divided merged groups by the sum of their areas rather than by their mean.
-- A table model cropped by `energy_band` to less than the energy grid of the response
-  left the bins outside unabsorbed (`MTable`, `ETable`) or empty (`ATable`); it raises,
-  as it does in `photon_flux` and `energy_flux` on a wider grid.
-- `APEC` in single precision lost the continuum of the bins far above its peak (percent
-  errors, negative bins).
-- `APEC` components built alike (one per pulse) are evaluated in one batch again.
-- `APEC(velocity=...)` without `broadening=True`, and `z` or `escale` on a table whose
-  file does not declare them, raise instead of being ignored.
-- A shared parameter is named after the first path added, so a later `add` never renames
-  a row, and a table kept in a variable stays the table of its model after an `add`.
-- `log_likelihood` and `log_posterior_prob` accept aliases, and raise on an unknown name
-  or a missing free parameter instead of ignoring it or failing without a message.
-  `log_likelihood` returns -inf at an impossible point, as `log_posterior_prob` does (it
-  returned the most negative float).
-- `set_priors` with a vector prior gives the parameter a vector value, as at
-  construction, instead of breaking every evaluation.
-- A path refused by `Model.add_path`, `add` or `add_background` leaves the model
-  unchanged: none of its nodes or parameters stay behind to be sampled.
-- A bare component added to a `Model` is wrapped once: added twice to the same
-  observation it is refused like a named model, and on several observations it is one
-  source.
-- `add_background` names its nodes after the observation (`obs_1_background`, ...) when
-  the observation has no name, and an `"own"` background may get its paths before or
-  after it. A background observation placed on a path without paths of its own raises
-  instead of silently contributing nothing.
-- Changing `model.n_points` or `model.sparse` after an evaluation takes effect.
-- A `Model` first evaluated inside `jax.jit` keeps working outside it, and a `Model` (so a
-  saved `FitResult`) survives `copy.deepcopy`, pickle and dill.
-- A multivariate prior (e.g. `MultivariateNormal`) on a vector parameter samples one value
-  of the parameter's shape, and a free vector built from a distribution alone works with
-  `array_to_dict` and `fakeit`.
-- `fakeit(model, model.prior_samples(...))` works with linked parameters and derived
-  quantities, which it ignores.
-- An `"own"` background seen through the same instrument as its source no longer raises
-  "must continue alike" when that instrument has an effect on the rate (e.g. `Pileup`).
-- Spectral models of the same structure that tie their parameters differently (one
-  parameter in two slots of one model only) are no longer evaluated together with wrong
-  values.
-- `forward(components=True)` through an effect on the rate: the counts recorded in energy
-  bins that no source reaches are shared by each source's whole rate, so the components
-  add up to the total.
-- Latent and fixed background recipes, and ungrouped spectra, no longer build a dense
-  n × n identity grouping matrix.
-- `+` refuses an operand without an additive component (e.g. `Tbabs() + Powerlaw()`),
-  which silently dropped the multiplicative component; use `*`.
-- The same multiplicative component used twice applies twice: `c * c * p` is `c²·p` (it
-  applied once).
-- `name=` given to a component is used: `(Powerlaw(name="hard") +
-  Blackbodyrad(name="soft")).named("src")` has parameters `src.hard.*` and `src.soft.*`.
-- `SpectralModel.integrated_flux` passes the model's tables to the compiled function
-  instead of embedding them, and prepares the model on its grid like fits do (0.9 s to
-  0.2 s per call with APEC).
-- `Powerlaw` stays accurate near alpha = 1 in single precision and has the right gradient
-  there (it was 0 within 1e-8 of alpha = 1, and float32 bins were off by up to 20 % at
-  alpha = 1.001).
-- `Blackbody`, `Blackbodyrad`, `FDcut` and `Highecut` no longer give NaN gradients where
-  an exponential overflows (small kT or Ef, especially in float32).
-- `NSatmos` has finite gradients inside 1.125 R_S, and shares its table between
-  instances, so models of the same structure are evaluated together.
-- `Agauss`, `Zagauss` and `Zgauss` no longer warn about float64 in single precision.
-- A Chandra Source Catalog pha3 file, whose `BACKFILE` names the file itself, gives its
-  background spectrum (`HDUCLAS2 = 'BKG'`): `obs.background_file` is `<file>[BKG]`, which
-  `Observation.from_file` reads. The source spectrum was loaded as its own background. A
-  file holding several spectra of one kind raises.
-- Counts are no longer truncated: a `RATE` column and the total counts rebuilt from a
-  NET spectrum are rounded (a NET spectrum lost about 4 % of its counts, and a `RATE`
-  column one count in a third of its channels). A `RATE` column that holds no whole
-  number of counts, to the precision of the column, raises.
-- A NET spectrum whose background file is `none` or missing raises instead of being
-  fitted as total counts.
-- `GROUPING = 0` (no grouping, written by CIAO) makes the channel a group of its own, as
-  in XSPEC and Sherpa. It was merged into the previous group, and a column of zeros
-  crashed.
-- `AREASCAL` multiplies the expected counts of the sources of its observation; it only
-  entered the background ratio.
-- A user energy grid with gaps, resampled onto another grid, no longer spreads flux into
-  its gaps.
-- An RMF row reads only its `N_GRP` groups, and a channel past the last one raises
-  instead of being dropped. RMFs are read up to 9 times faster.
-- `DataPHA(counts, exposure)` works with its default `quality`.
-- `min_counts` and `grouping` in the plots (`plot_counts`, `plot_model`,
-  `plot_residuals`, `plot_ppc`) no longer merge groups across a gap (bad channels, chip
-  gaps): the gap stays empty and the plotted density matches the counts.
-- Residuals in σ against predictive draws show the groups where every draw is 0 (with
-  the variance of a single count among the draws, a lower bound) instead of dropping them.
-- The treescope figures of grating spectra and responses (channels in decreasing energy,
-  e.g. RGS) no longer fail.
-- Each `FitResult` keeps its own copy of the model: editing `result.model` no longer
-  changes the fitter, its next fits or other results.
-- `FitResult.converged`, `to_chain`, `table` and `plot_corner` leave out posterior
-  variables that cannot vary (derived from fixed parameters only), which made `converged`
-  always False and the corner plot crash; `to_chain` works with a single free parameter.
-- `FitResult.plot_ppc(components=...)` draws on each observation the names that reach it,
-  instead of raising on a background spectrum.
-- Extra observed sites of your own NumPyro model (`numpyro.factor`, a measurement) no
-  longer crash the fit after sampling; they stay out of the log-likelihood and posterior
-  groups.
+- `sampler="aies"` and `sampler="ess"` run without `num_chains`.
+- `VIFitter`: a Laplace guide keeps its covariance instead of collapsing onto the maximum a
+  posteriori, and the default guide starts at the median of the priors.
+- `plot_ppc`: the residuals in σ were half their size, and the error bars of the data were
+  √2 too large. `min_counts` and `grouping` no longer merge groups across a gap.
+- A table model cropped by `energy_band` to less than the energy grid of the response raises
+  an error, instead of leaving the bins outside unabsorbed or empty.
+- `APEC` in single precision no longer loses the continuum far above its peak.
+- `Powerlaw` stays accurate near alpha = 1 in single precision. `Blackbody`, `Blackbodyrad`,
+  `FDcut`, `Highecut` and `NSatmos` no longer give NaN gradients.
+- `log_likelihood` and `log_posterior_prob` raise an error for an unknown name or a missing
+  free parameter.
+- A pha3 file of the Chandra Source Catalog gives its background spectrum, instead of the
+  source spectrum.
+- `converged`, `to_chain` and `plot_corner` leave out the variables derived from fixed
+  parameters only, which made `converged` always False.
 - Importing `jaxspec.fit` no longer initialises the JAX backend, so
   `numpyro.set_host_device_count` still works afterwards.
-- `photon_flux`, `energy_flux` and `luminosity` of a `FitResult` evaluate the posterior
-  draws in batches, which bounds their memory (APEC models).
+- Fluxes and luminosities are computed in batches of draws, which bounds their memory with
+  APEC.
 
 ### Removed
 
-- `jaxspec.data._validation` (#296): its checks guarded the 0.4 `from_matrix` boundaries
-  and needed `sparse`; what applies to the readers is in `jaxspec.data.ogip`.
+- `Zgauss`, `Agauss`, `Zagauss`, `zTbabs` and `Zedge`. Use `Gauss(redshift=z)`,
+  `Gauss(lambdal=...)`, `Tbabs(redshift=z)` and `Edge(redshift=z)` instead. The `E_l`
+  parameter of `Lorentz` is renamed `El`.
+- Sums of multiplicative components, such as `(Tbabs() + c) * Powerlaw()`. `+` adds spectra
+  only.
+- `SpectralModel.parameters`, `graph`, `branches`, `to_mermaid` and `energy_flux`. Use
+  `Model.parameters`, `paths`, `Model.to_mermaid()` and `integrated_flux(..., energy=True)`.
+  `photon_flux(split_branches=True)` becomes `photon_flux(components=True)`.
+- `Observation.plot_counts()`. Use `jaxspec.plot.plot_counts(obs)`.
+- `jaxspec.model.list`, `jaxspec.util.integrate`, `jaxspec.util.misc`,
+  `jaxspec.util.abundance.element_data`, `NSatmos.interp_flux_func`, the
+  `consolidate_samples` argument of `build_inference_data` and
+  `find_file_or_compressed_in_dir`.
+- The dependencies `flax`, `sparse`, `mendeleev`, `seaborn`, `cmasher` and `interpax`.
 
-- `Observation.plot_counts()`, replaced by `jaxspec.plot.plot_counts(obs)`.
-- The live comparisons against XSPEC (`tests/_deferred`), to be ported later.
-- The `flax` and `sparse` dependencies.
-- `jaxspec.model.list`, `jaxspec.util.integrate`, `jaxspec.util.misc.catchtime` and
-  `jaxspec.util.abundance.element_data`, all unused, and the `mendeleev` and `seaborn`
-  dependencies.
-- `NSatmos.interp_flux_func`, the `consolidate_samples` argument of
-  `Fitter.build_inference_data` (the samples are always gathered on one device), and
-  `jaxspec.data.util.find_file_or_compressed_in_dir`.
-- `DataPHA.channel`, `backfile`, `respfile`, `ancrfile` and `flags`; the raw columns of
-  `DataARF`; `DataRMF.low_threshold`, `matrix` and its raw columns.
+## [0.4.1] — 2026-10-26
 
-## [0.4.0] — unreleased
+### Changed
+
+- The OGIP readers check their inputs (#296). They refuse masked values, fractional or
+  negative counts, a non-positive exposure, invalid energy bins, and negative or non-finite
+  areas and matrix elements. A `RATE` column must give whole counts. Energies in eV, areas
+  in m² and exposures in other units than seconds are converted. NET spectra are refused:
+  give the TOTAL and BKG spectra instead. 0.4.0 rebuilt the total counts of a NET spectrum
+  and truncated them.
+- Channels are matched by their numbers (#296): the channels of a spectrum with those of
+  `EBOUNDS`, and the channels of the groups of an RMF with those of `EBOUNDS` too. An RMF
+  row reads only its `N_GRP` groups, and a channel absent from `EBOUNDS` raises an error.
+- A response that includes the effective area (`HDUCLAS3 = 'FULL'`, or a matrix in units of
+  area) raises an error when an ARF is given with it, and an ARF must have the energy bins
+  of its RMF (#296). A file with several `MATRIX` extensions raises an error. The unit `au`
+  of the CXC ACIS responses is read as dimensionless.
+- The channels of a group must share their source and background scaling. A group that
+  mixes them is split, with a warning (#296).
+- A spectral model is evaluated as it is written (#307). Adding a multiplicative component
+  to an additive one, or multiplying two additive models, raises an error. A component
+  instance can appear only once in a model. `SpectralModel` gains the `graph` and
+  `parameters` properties.
+- `energy_grid` must be finite, positive and strictly increasing (#307).
+
+### Fixed
+
+- The `GROUPING` and `QUALITY` columns take precedence over a keyword, as in Sherpa and
+  XSPEC (#296). The bad channels of the example spectra of NGC 7793 ULX-4, flagged in the
+  column only, were read as good. `GROUPING = 0` makes the channel a group of its own, as
+  in XSPEC and Sherpa: it was merged into the previous group, and a column of zeros
+  crashed.
+- The bad channels of the background are added to the quality of the source, and the
+  grouping filtered by quality also applies to the background counts (#296).
+- `AREASCAL` multiplies the expected counts of the source. It only entered the background
+  ratio (#296).
+- A sum of multiplicative components applies, and `Tbabs() + Powerlaw()` raises an error
+  instead of dropping the multiplicative component (#307).
+- The flux is moved between energy grids by the overlap of their bins, so a grid with gaps
+  no longer spreads flux into them (#307).
+- The files named in the header of a spectrum (`RESPFILE`, `ANCRFILE`, `BACKFILE`) are found
+  by their exact name or this name followed by `.gz`, and never by a file that shares their
+  prefix (#285). An absolute name is kept as it is. A missing file raises a
+  `FileNotFoundError` that lists the paths tried.
+- `load_example_pha`, `load_example_instruments` and `load_example_obsconf` return their
+  observations in the same order and with matching types (#285).
+
+## [0.4.0] — 2026-09-04
 
 This is a large, **breaking** release. The prior specification, the forward model and the
 result object were all reworked; almost every fitting script written against 0.3.x needs

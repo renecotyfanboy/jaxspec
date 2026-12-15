@@ -1,13 +1,14 @@
-"""Building a graph, placing its reprojections, and walking it.
+"""Functions to build a graph, add its reprojections, and walk it.
 
-A graph is a networkx ``MultiDiGraph`` whose edges are keyed by the label of the
-contribution they carry: a contribution only follows the edges of its label. The edges
-from a parameter node are keyed by the argument they feed.
+A graph is a networkx ``MultiDiGraph``. The key of each edge is the label of the
+contribution that the edge carries, and a contribution only follows the edges that carry
+its label. The key of an edge that starts from a parameter node is the name of the
+argument that the parameter feeds.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from itertools import pairwise
 from typing import Any
 
@@ -17,21 +18,21 @@ import jax.numpy as jnp
 import networkx as nx
 
 from .node import DataNode, Node, ParamNode, Reprojection
-from .space import EnergyGrid
+from .space import EnergyGrid, describe
 
 
 def connect(graph: nx.MultiDiGraph, nodes: Sequence[Node], label: str):
-    """Add the path of one contribution: an edge from each node to the next, keyed by
-    `label`, and the parameters of the nodes, plugged by the name of their argument."""
+    """Add the path of one contribution to the graph. The function adds an edge with the key
+    `label` from each node to the next one, and plugs the parameters of the nodes."""
     graph.add_edges_from((u, v, label) for u, v in pairwise(nodes))
     for node in nodes:
         plug_parameters(graph, node)
 
 
 def plug_parameters(graph: nx.MultiDiGraph, node: Node):
-    """Plug a parameter node into each argument of `node` that a parameter feeds. A
-    parameter is one node per graph, named after the first node it feeds
-    (``<node>.<argument>``): a Param shared by several nodes feeds them all."""
+    """Plug the parameters of `node` into it. Each parameter gets an edge to `node`, and the
+    key of this edge is the name of the argument that the parameter feeds. A Param has a
+    single `ParamNode` in a graph, named after the first node that it feeds."""
     known = graph.graph.setdefault("parameters", {})
     for argument, param in node.parameters().items():
         if param not in known:
@@ -43,55 +44,47 @@ def plug_parameters(graph: nx.MultiDiGraph, node: Node):
 
 
 def parameter_nodes(graph: nx.MultiDiGraph) -> dict[str, ParamNode]:
-    """The parameter nodes of the graph, by name, in the order they were plugged."""
+    """The parameter nodes of the graph, by name, in the order in which they were plugged."""
     return {node.name: node for node in graph.graph.get("parameters", {}).values()}
 
 
-def plugged(graph: nx.MultiDiGraph, node: Node) -> bool:
-    """Whether a parameter node is plugged into `node`."""
-    return any(isinstance(param, ParamNode) for param in graph.predecessors(node))
+def feeds(graph: nx.MultiDiGraph, node: Node | None = None) -> list[tuple[ParamNode, Node, str]]:
+    """The parameters plugged in the graph, or in `node` alone when it is given. Each one is a
+    tuple ``(parameter node, the node it feeds, the argument)``."""
+    edges = graph.edges(keys=True) if node is None else graph.in_edges(node, keys=True)
+    return [edge for edge in edges if isinstance(edge[0], ParamNode)]
 
 
-def labels(graph: nx.MultiDiGraph) -> list[str]:
-    """The labels of the contributions: the keys of the edges, but those of the parameters."""
-    return list(
-        dict.fromkeys(key for u, _, key in graph.edges(keys=True) if not isinstance(u, ParamNode))
-    )
-
-
-def path_of(graph: nx.MultiDiGraph, label: str) -> list[Node]:
-    """The nodes one contribution goes through, in order: the edges keyed by its label."""
-    edges = [(u, v) for u, v, key in graph.edges(keys=True) if key == label]
-    return list(nx.topological_sort(nx.DiGraph(edges)))
+def paths(graph: nx.MultiDiGraph) -> dict[str, list[Node]]:
+    """The nodes that each contribution goes through, in order, by label."""
+    edges: dict[str, list] = {}
+    for u, v, label in graph.edges(keys=True):
+        if not isinstance(u, ParamNode):
+            edges.setdefault(label, []).append((u, v))
+    return {label: list(nx.topological_sort(nx.DiGraph(pairs))) for label, pairs in edges.items()}
 
 
 def same(space: Any, target: Any) -> bool:
-    """Whether values on `space` are on `target` already."""
+    """Whether values defined on `space` are already defined on `target`."""
     if isinstance(space, EnergyGrid) and isinstance(target, EnergyGrid):
         return target.same_bins(space)
     return space == target
 
 
-def describe(space: Any, outputs: Sequence = ()) -> str:
-    """A short description of a space; channels are groups when one of the `outputs` (the
-    spaces of the outputs of a graph) is on them."""
-    if isinstance(space, EnergyGrid):
-        return f"{len(space)} bins" + (f" ({space.name})" if space.name else "")
-    if space is None:
-        return ""
-    groups = any(space is output for output in outputs)
-    return f"{len(space)} {'groups' if groups else 'channels'}"
-
-
 def resolve(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
-    """The graph to evaluate, read once backwards along each contribution.
+    """Return the graph to evaluate, in which the space of each node is chosen and the
+    reprojections are added.
 
-    Each node takes its input on the space it `needs` for what the node after it takes:
-    a node that works on any grid takes the space of the node after it, so that nothing
-    is converted; a node with a space of its own keeps it; a convolution takes a wider
-    grid. A `Reprojection` is placed where a node gives another grid than the next one
-    takes, shared by the contributions that need the same. The space of each
-    contribution at each node is in ``graph.graph["spaces"]``.
+    `resolve` reads each contribution backwards, from its output. Each node takes its input
+    on the space that it `needs` in order to give its output on the space that the next
+    node takes. When a node gives another grid than the grid that the next node takes,
+    `resolve` adds a `Reprojection` between them. The space of each contribution at each
+    node is stored in ``graph.graph["spaces"]``.
+
+    `resolve` raises an error for a path that does not start at a source or does not end at
+    an output, for two outputs with the same name, and for two spaces that no reprojection
+    can join. A graph that is already resolved, or that was made by `fuse`, is returned as
+    it is.
     """
     if graph.graph.get("resolved"):
         return graph
@@ -101,8 +94,7 @@ def resolve(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
     resolved = nx.MultiDiGraph()
     resolved.graph.update(graph.graph)
     spaces, transfers = {}, {}
-    for label in labels(graph):
-        path = path_of(graph, label)
+    for label, path in paths(graph).items():
         if not path[0].source:
             raise ValueError(f"{label} does not start at a source: {path[0].name}.")
         if not isinstance(path[-1], DataNode):
@@ -124,22 +116,26 @@ def resolve(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
             nodes.insert(0, node)
             spaces[node, label] = needed = space
         resolved.add_edges_from((u, v, label) for u, v in pairwise(nodes))
-    for param, node, argument in graph.edges(keys=True):
-        if isinstance(param, ParamNode):
-            resolved.add_edge(param, node, key=argument)
+    for param, node, argument in feeds(graph):
+        resolved.add_edge(param, node, key=argument)
     resolved.graph.update(spaces=spaces, resolved=True)
     return resolved
 
 
-def plan(graph: nx.MultiDiGraph) -> str:
-    """What `resolve` decided, one line per contribution: the grid its source is
-    evaluated on, and the reprojections on its way."""
+def decisions(graph: nx.MultiDiGraph) -> Iterator[tuple[str, list[Node], Any]]:
+    """The contributions of the resolved graph. Each one is a tuple
+    ``(label, path, space of its source)``, and the path includes the reprojections."""
     resolved = resolve(graph)
-    spaces, lines = resolved.graph["spaces"], []
-    outputs = [node.space for node in resolved if isinstance(node, DataNode)]
-    for label in labels(resolved):
-        path = path_of(resolved, label)
-        steps = [f"{path[0].name} on {describe(spaces[path[0], label], outputs)}"]
+    for label, path in paths(resolved).items():
+        yield label, path, resolved.graph["spaces"][path[0], label]
+
+
+def plan(graph: nx.MultiDiGraph) -> str:
+    """The decisions of `resolve`, as text. For each contribution, the text gives the grid of
+    its source and its reprojections."""
+    lines = []
+    for label, path, space in decisions(graph):
+        steps = [f"{path[0].name} on {describe(space)}"]
         steps += [
             f"reprojected onto {describe(node.target)} for {after.name}"
             for node, after in pairwise(path)
@@ -149,18 +145,20 @@ def plan(graph: nx.MultiDiGraph) -> str:
     return "\n".join(lines)
 
 
-def arrays(graph: nx.MultiDiGraph) -> list[list[jax.Array]]:
-    """The arrays of the nodes of the resolved graph, in the order `evaluate` walks it.
+def arrays(graph: nx.MultiDiGraph, sent: dict | None = None) -> list[list[jax.Array]]:
+    """The arrays of the nodes, in the order in which `evaluate` walks the nodes. They are
+    meant to be passed to compiled code as arguments, so that they are not embedded in it
+    as constants.
 
-    Compiled code receives them as arguments, instead of holding them as constants. An
-    array held by several nodes (the tables of a component used twice) is sent once.
+    An array held by several nodes is sent only once. An array held by several graphs is
+    also sent only once, when these graphs are given the same ``sent`` dict.
     """
-    sent = {}
+    sent = {} if sent is None else sent
 
     def send(x):
         if id(x) not in sent:
-            sent[id(x)] = jnp.asarray(x)
-        return sent[id(x)]
+            sent[id(x)] = x, jnp.asarray(x)  # x kept alive: its id stays its own
+        return sent[id(x)][1]
 
     # Concrete arrays even when first asked inside a trace, so that they can be kept.
     with jax.ensure_compile_time_eval():
@@ -187,38 +185,36 @@ def evaluate(
     arrays: Sequence | None = None,
     components: bool = False,
 ) -> dict:
-    """What reaches every output (`DataNode`), in one walk of the resolved graph in
-    topological order: ``{output: value}``, or ``{output: {label: value}}`` with
-    `components`.
+    """Walk the graph and return the value that reaches each output, as ``{output: value}``.
+    With `components`, the contributions are returned separately, as
+    ``{output: {label: value}}``.
 
-    `values` gives parameters by name; the others take the value of their `Param`.
-    `arrays`, from `arrays(graph)`, gives the nodes their arrays (in compiled code).
-
-    Without `components`, contributions that go on through the same linear nodes to the
-    same output are summed where they meet: the nodes after compute once for all of them.
+    `values` gives the values of parameters by name, and the other parameters take the
+    value of their `Param`. In compiled code, `arrays` gives the arrays of the nodes, as
+    returned by `arrays(graph)`. Without `components`, the contributions that go on through
+    the same linear nodes are summed at the node where they meet, so that the following
+    nodes compute only once.
     """
     graph = resolve(graph)
     spaces = graph.graph["spaces"]
     values = {} if values is None else values
     order = list(nx.topological_sort(graph))
     given = {} if arrays is None else dict(zip(order, arrays))
-    written = labels(graph)  # outputs list their contributions in this order
-    paths = {} if components else {label: path_of(graph, label) for label in written}
+    written = paths(graph)  # outputs list their contributions in this order
     inbox = {node: {} for node in graph}  # what reaches each node, {label: value}
     outputs = {}
     for node in order:
         if isinstance(node, ParamNode):
             continue  # read by the nodes it is plugged into
         params = {
-            argument: values[param.name] if param.name in values else param.param.value
-            for param, _, argument in graph.in_edges(node, keys=True)
-            if isinstance(param, ParamNode)
+            argument: values.get(param.name, param.param.value)
+            for param, _, argument in feeds(graph, node)
         }
         incoming = inbox[node]
         if node.source:  # a source starts one contribution per path
             incoming = {label: None for *_, label in graph.out_edges(node, keys=True)}
         elif node.linear and not components:
-            incoming = _summed(incoming, node, paths)
+            incoming = _summed(incoming, node, written)
         on = {label: spaces.get((node, label), node.space) for label in incoming}
         live = _with_arrays(node, given[node]) if node in given and node.traced else node
         result = live.apply(incoming, on, **params)
@@ -232,8 +228,9 @@ def evaluate(
 
 
 def _summed(values: dict, node: Node, paths: Mapping[str, list[Node]]) -> dict:
-    """`values`, with the contributions whose path from `node` to their output is the
-    same, and made of linear nodes, summed under the first of their labels."""
+    """Return `values` after summing the contributions that can be summed at `node`: those
+    whose path from `node` onwards is the same and only goes through linear nodes. The sum
+    is stored under the first of their labels."""
     summed, first = {}, {}
     for label, value in values.items():
         rest = paths[label][paths[label].index(node) :]

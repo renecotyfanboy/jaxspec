@@ -28,16 +28,15 @@ import pytest
 
 # Entry points a user might reach for *first*. Order matters here, so each gets its own
 # interpreter; keep the list to genuine entry points to bound the runtime.
+# (`jaxspec.fit._fitter` and `jaxspec.model.abc` import their package first: no entry of
+# their own.)
 ENTRY_POINTS = [
-    "jaxspec",
     "jaxspec.result",
     "jaxspec.plot",
     "jaxspec.fit",
-    "jaxspec.fit._fitter",
     "jaxspec.data",
     "jaxspec.forward",
     "jaxspec.model",
-    "jaxspec.model.abc",
 ]
 
 
@@ -54,15 +53,18 @@ def test_module_imports_first_in_a_fresh_interpreter(module):
     ), f"`import {module}` failed as the first jaxspec import:\n{result.stderr}"
 
 
-def test_from_import_of_plot_corner_comparison():
-    """The exact line used in docs/examples/background.md."""
+def test_debug_info_script_runs():
+    """`jaxspec-debug-info` is the command users run when their install is broken: it
+    depends on nothing beyond the standard library and the packages it reports on. Run out
+    of process, so that a module already imported cannot hide a missing dependency."""
     result = subprocess.run(
-        [sys.executable, "-c", "from jaxspec.plot import plot_corner_comparison"],
+        [sys.executable, "-c", "from jaxspec.scripts.debug import debug_info; debug_info()"],
         capture_output=True,
         text=True,
-        env={**os.environ, "MPLBACKEND": "Agg"},
     )
     assert result.returncode == 0, result.stderr
+    assert "jaxspec" in result.stdout
+    assert "not installed" not in result.stdout.split("JAX")[0].split("Packages")[1]
 
 
 def _all_jaxspec_modules() -> list[str]:

@@ -1,17 +1,19 @@
 """How components combine into a spectral model: its paths, the nodes they go through,
 the names, and the fluxes of a model on its own."""
 
-import warnings
+import copy
+import pickle
 
-import jax
 import numpy as np
 import pytest
+
+from helpers import no_captured_constants
 
 from jaxspec.graph.space import EnergyBins
 from jaxspec.model import spectral
 from jaxspec.model.additive import Blackbodyrad, Gauss, Powerlaw
-from jaxspec.model.convolution import Gsmooth
 from jaxspec.model.multiplicative import MultiplicativeConstant, Phabs, Tbabs
+from jaxspec.model.operators import Gsmooth, Vbroad
 from jaxspec.model.spectral import SpectralModel
 
 EDGES = np.geomspace(0.5, 10.0, 11)
@@ -69,25 +71,45 @@ def test_a_component_added_twice_gives_two_paths():
 
 
 def test_in_a_product_what_is_written_on_the_right_applies_first():
-    smooth, absorb, line = Gsmooth(), Tbabs(), Gauss()
+    smooth, absorb, line = Gsmooth(margin=0.5), Tbabs(), Gauss()
 
-    assert names((absorb * smooth * line).named("m"))["gauss_1"] == [
+    assert names((absorb * smooth @ line).named("m"))["gauss_1"] == [
         "m.gauss_1",
         "m.gsmooth_1",
         "m.tbabs_1",
     ]
-    assert names((smooth * absorb * line).named("m"))["gauss_1"] == [
-        "m.gauss_1",
-        "m.tbabs_1",
-        "m.gsmooth_1",
-    ]
+    # Python reads (smooth @ absorb) * line: the same paths as smooth @ (absorb * line).
+    for model in (smooth @ absorb * line, smooth @ (absorb * line)):
+        assert names(model.named("m"))["gauss_1"] == ["m.gauss_1", "m.tbabs_1", "m.gsmooth_1"]
     # A factor written on the right commutes, and is applied after.
     assert names((line * absorb).named("m"))["gauss_1"] == ["m.gauss_1", "m.tbabs_1"]
 
 
-def test_a_convolution_on_the_right_is_refused():
+@pytest.mark.parametrize("apply", [lambda m, op: m * op, lambda m, op: m @ op], ids=["*", "@"])
+def test_an_operator_on_the_right_is_refused(apply):
     with pytest.raises(ValueError, match="applies to what is written on its right"):
-        Powerlaw() * Gsmooth()
+        apply(Powerlaw(), Gsmooth(margin=0.5))
+
+
+@pytest.mark.parametrize(
+    "compose, message",
+    [
+        pytest.param(lambda: Gsmooth(margin=0.5) * Gauss(), "Gsmooth is an operator", id="op*m"),
+        pytest.param(
+            lambda: Tbabs() * Gsmooth(margin=0.5) * Gauss(), "Gsmooth is an operator", id="f*op*m"
+        ),
+        pytest.param(lambda: Gsmooth(margin=0.5) * Tbabs(), "Gsmooth is an operator", id="op*f"),
+        pytest.param(lambda: Tbabs() @ Gauss(), "Tbabs is a multiplicative", id="f@m"),
+        pytest.param(
+            lambda: Gsmooth(margin=0.5) @ Tbabs() @ Gauss(),
+            "Tbabs is a multiplicative",
+            id="op@f@m",
+        ),
+    ],
+)
+def test_an_operator_applies_with_matmul_and_a_factor_with_mul(compose, message):
+    with pytest.raises(ValueError, match=message):
+        compose()
 
 
 @pytest.mark.parametrize(
@@ -120,6 +142,8 @@ def test_components_are_named_in_the_order_written():
         _ = (Powerlaw(name="a.b") + Gauss()).components
     with pytest.raises(ValueError, match="dot-free"):
         Powerlaw().named("src.x")
+    with pytest.raises(ValueError, match="without '#'"):  # it numbers the paths of a component
+        _ = (Powerlaw(name="a#2") + Powerlaw(name="a") + Powerlaw(name="a")).components
 
 
 def test_a_model_is_named_before_its_paths_are_made():
@@ -158,14 +182,8 @@ def test_integrated_flux_passes_its_tables_as_arguments():
     draws = {"powerlaw_1.alpha": np.array([[1.5, 1.7], [1.9, 2.1]]), "powerlaw_1.norm": 1e-3}
     edges = np.linspace(0.5, 10.0, 100 * 4 + 1)  # 100 bins of 4 sub-bins
 
-    previous = jax.config.jax_captured_constants_warn_bytes
-    jax.config.update("jax_captured_constants_warn_bytes", 50_000)
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message="A large amount of constants")
-            flux = model.integrated_flux(0.5, 10.0, params=draws, n_grid=100)
-    finally:
-        jax.config.update("jax_captured_constants_warn_bytes", previous)
+    with no_captured_constants(50_000):
+        flux = model.integrated_flux(0.5, 10.0, params=draws, n_grid=100)
 
     expected = [
         [
@@ -194,6 +212,31 @@ def test_integrated_flux_is_compiled_once(monkeypatch):
     np.testing.assert_array_equal(first, second)
 
 
+def test_integrated_flux_follows_set_parameters(monkeypatch):
+    """The fixed values are arguments of the compiled band, never its constants: a new
+    value is used without compiling again."""
+    model = Powerlaw(alpha=2.0, norm=1.0).named("m")
+    calls = []
+    evaluate = spectral.evaluate
+    monkeypatch.setattr(spectral, "evaluate", lambda *a, **k: calls.append(1) or evaluate(*a, **k))
+    model.integrated_flux(1.0, 10.0)
+    model.powerlaw_1.set_parameters({"alpha": 3.0})
+
+    flux = model.integrated_flux(1.0, 10.0)
+
+    assert len(calls) == 1
+    np.testing.assert_allclose(flux, 0.495, rtol=1e-3)
+    np.testing.assert_allclose(flux, model.photon_flux(1.0, 10.0), rtol=1e-3)
+
+
+def test_a_model_pickles_without_its_compiled_bands():
+    model = Powerlaw(alpha=2.0, norm=1.0).named("m")
+    flux = model.integrated_flux(1.0, 10.0)
+    twin = pickle.loads(pickle.dumps(model))
+
+    np.testing.assert_allclose(twin.integrated_flux(1.0, 10.0), flux, rtol=1e-12)
+
+
 def test_the_energy_flux_weights_each_sub_bin_by_its_middle():
     model = Powerlaw(alpha=2.0, norm=1e-3).named("src")
     # E N(E) = norm / E: the energy flux is norm ln(e_max / e_min) keV per cm² and second.
@@ -206,7 +249,7 @@ def test_the_energy_flux_weights_each_sub_bin_by_its_middle():
 def test_a_model_without_name_is_evaluated_alone():
     model = Tbabs(nh=0.1) * Powerlaw()
 
-    assert model._alone.name == "model" and model._alone is model._alone
+    assert model._with_name.name == "model" and model._with_name is model._with_name
     np.testing.assert_allclose(
         model.photon_flux(E_LOW, E_HIGH), model.named("x").photon_flux(E_LOW, E_HIGH), rtol=1e-15
     )
@@ -214,13 +257,21 @@ def test_a_model_without_name_is_evaluated_alone():
 
 
 def test_a_model_evaluated_once_still_pickles_and_copies():
-    import copy
-    import pickle
-
-    from jaxspec.model.convolution import Vbroad
-
-    model = (Tbabs(nh=0.1) * (Powerlaw() + Vbroad(sigma=100.0) * Gauss())).named("src")
+    model = (Tbabs(nh=0.1) * (Powerlaw() + Vbroad(sigma=100.0) @ Gauss())).named("src")
     flux = model.photon_flux(E_LOW, E_HIGH)  # its nodes now hold what they prepared
 
     for twin in (pickle.loads(pickle.dumps(model)), copy.deepcopy(model)):
         np.testing.assert_allclose(twin.photon_flux(E_LOW, E_HIGH), flux, rtol=1e-15)
+
+
+def test_a_model_of_factors_applies_twice():
+    """f * (f * x) uses the components of f twice, as t * t * x does."""
+    absorption, source = Tbabs(nh=0.3), Powerlaw(alpha=1.5, norm=1.0)
+    factors = SpectralModel.from_component(absorption)
+    low, high = np.linspace(0.5, 2.0, 16)[:-1], np.linspace(0.5, 2.0, 16)[1:]
+
+    np.testing.assert_allclose(
+        (factors * (factors * source)).photon_flux(low, high),
+        (absorption * absorption * source).photon_flux(low, high),
+        rtol=1e-12,
+    )

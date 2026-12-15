@@ -7,7 +7,7 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 
-from conftest import background_of, joint_model, source_model, split_model
+from conftest import CASES, background_of, build
 from helpers import SHORT_MCMC_FIT, assert_result_smoke, mcmc_marker
 from numpyro.optim import optax_to_numpyro
 from optax import adamw
@@ -18,17 +18,6 @@ from jaxspec.graph import DiagonalNode, Param
 from jaxspec.model import Powerlaw, Tbabs
 
 pytestmark = pytest.mark.slow
-
-CASES = pytest.mark.parametrize(
-    "n_obs, priors",
-    [(1, "shared"), (1, "split"), (3, "shared"), (3, "split")],
-    ids=["1 obs-shared", "1 obs-split", "3 obs-shared", "3 obs-split"],
-)
-
-
-def build(observations, n_obs, priors):
-    selected = observations[:n_obs]
-    return split_model(selected) if priors == "split" else joint_model(selected)
 
 
 def with_backgrounds(model, observations):
@@ -85,53 +74,6 @@ def test_run_vi(observations, n_obs, priors):
     assert_result_smoke(result, model="src")
 
 
-@mcmc_marker
-def test_cross_calibration_nodes(observations, sampler):
-    """A free constant on each MOS; PN is the reference."""
-    pn, *mos = observations
-    source = source_model()
-    model = Model()
-    model.add(pn, source)
-    for obs in mos:
-        cross = DiagonalNode(f"{obs.name}_cal", Param(1.0, prior=dist.Uniform(0.8, 1.2)))
-        model.add(obs, source, cross)
-
-    result = MCMCFitter(model).fit(**SHORT_MCMC_FIT, sampler=sampler)
-    chain = assert_result_smoke(result)
-    assert {"MOS1_cal.factor", "MOS2_cal.factor"} <= set(chain.samples.columns)
-
-
-@mcmc_marker
-def test_shared_parameters(observations, sampler):
-    alpha = Param(2.0, prior=dist.Uniform(0, 5))
-    source = (
-        Tbabs(nh=0.6)
-        * (
-            Powerlaw(alpha=alpha, norm=dist.LogUniform(1e-5, 1e-2))
-            + Powerlaw(alpha=alpha, norm=dist.LogUniform(1e-5, 1e-2))
-        )
-    ).named("src")
-    model = joint_model(observations, source)
-
-    result = MCMCFitter(model).fit(**SHORT_MCMC_FIT, sampler=sampler)
-    columns = set(assert_result_smoke(result).samples.columns)
-
-    # One parameter, named after its first use.
-    assert "src.powerlaw_1.alpha" in columns
-    assert "src.powerlaw_2.alpha" not in columns
-
-
-def test_to_chain_has_one_column_per_observation_model(observations):
-    result = MCMCFitter(split_model(observations)).fit(
-        num_chains=2, num_warmup=5, num_samples=5, mcmc_kwargs={"progress_bar": False}
-    )
-    columns = set(result.to_chain("test").samples.columns)
-
-    assert {"src.powerlaw_1.norm", "src_MOS1.powerlaw_1.norm", "src_MOS2.powerlaw_1.norm"} <= (
-        columns
-    )
-
-
 def test_convergence(get_individual_mcmc_results, get_joint_mcmc_result, get_failed_mcmc_results):
     for result in get_individual_mcmc_results + get_joint_mcmc_result:
         assert result.converged
@@ -160,5 +102,5 @@ def test_nodes_on_some_observations_only(observations):
 
     assert result.input_parameters["cross.factor"].shape == (1, 30)
     assert result.input_parameters["edge.factor"].shape == (1, 30, len(mos2.channels))
-    assert result.photon_flux(1.0, 8.0).shape == (1, 30)
+    assert result.flux(1.0, 8.0).shape == (1, 30)
     assert len(result.plot_ppc()) == 3

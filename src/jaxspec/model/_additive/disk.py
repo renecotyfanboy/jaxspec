@@ -125,7 +125,7 @@ def _diskbb_log_shape(energy, tin):
 def _is_standard_exponent(p) -> bool:
     """Whether ``p`` is the standard exponent as a Python float, hence fixed at trace time.
 
-    The table carries no derivative in ``p``, so only a static exponent may use it;
+    The table carries no derivative in ``p``, so only a static exponent may use it.
     `Diskpbb` always passes an array.
     """
     return isinstance(p, float) and p == STANDARD_RADIAL_EXPONENT
@@ -202,7 +202,7 @@ class Diskbb(AdditiveComponent):
           ``flux_band``
 
     !!! abstract "Constructor arguments"
-        * ``flux_band``: normalization band in keV; defaults to 0.5--10 keV
+        * ``flux_band``: normalization band in keV, 0.5--10 keV by default
     """
 
     Tin: Param = param(1.0)
@@ -217,7 +217,7 @@ class Diskbb(AdditiveComponent):
             energy, Tin, STANDARD_RADIAL_EXPONENT, norm, self.flux_band
         )
 
-    def derived_quantities(self, *, Tin, norm):
+    def derived_quantities(self, *, Tin, norm, **_):
         return {
             "norm_xspec": _xspec_normalization(Tin, STANDARD_RADIAL_EXPONENT, norm, self.flux_band)
         }
@@ -241,7 +241,7 @@ class Diskpbb(AdditiveComponent):
           ``flux_band``
 
     !!! abstract "Constructor arguments"
-        * ``flux_band``: normalization band in keV; defaults to 0.5--10 keV
+        * ``flux_band``: normalization band in keV, 0.5--10 keV by default
     """
 
     Tin: Param = param(1.0)
@@ -256,5 +256,5 @@ class Diskpbb(AdditiveComponent):
         # jnp.asarray(p) keeps the quadrature kernel, even for a fixed p = 0.75.
         return _normalized_disk_continuum(energy, Tin, jnp.asarray(p), norm, self.flux_band)
 
-    def derived_quantities(self, *, Tin, p, norm):
+    def derived_quantities(self, *, Tin, p, norm, **_):
         return {"norm_xspec": _xspec_normalization(Tin, jnp.asarray(p), norm, self.flux_band)}

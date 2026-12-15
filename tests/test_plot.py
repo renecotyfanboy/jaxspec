@@ -9,13 +9,18 @@ import numpyro.distributions as dist
 import pytest
 import scipy.sparse
 
+from conftest import background_of, source_model
+from helpers import legend_texts
 from matplotlib.container import ErrorbarContainer
 from matplotlib.patches import StepPatch
 
-from jaxspec.forward import ARF, RMF, Channels, EnergyGrid, Model, Observation, fakeit
-from jaxspec.model.additive import Powerlaw
-from jaxspec.plot import plot_counts, plot_model, plot_ppc, plot_residuals
+from jaxspec.forward import ARF, RMF, Model, Observation, Response, fakeit
+from jaxspec.graph import Channels, EnergyGrid
+from jaxspec.model.additive import Gauss, Powerlaw
+from jaxspec.model.spectral import BATCH
+from jaxspec.plot import _predictive, plot_counts, plot_model, plot_ppc, plot_residuals
 from jaxspec.plot._draw import _poisson_interval
+from jaxspec.plot._predictive import _parts
 from jaxspec.result import FitResult
 
 EXPOSURE = 1e3
@@ -23,18 +28,24 @@ EDGES = np.array([1.0, 2.0, 3.0, 5.0, 8.0])
 COUNTS = np.array([10, 0, 40, 7])
 
 
-def toy(counts=COUNTS, edges=EDGES, quality=None, area=None):
+def toy(counts=COUNTS, edges=EDGES, quality=None, area=None, **kwargs):
     """Four channels one to one with the energy bins, an ARF of ``area`` (100 cm² by default)."""
     n = len(edges) - 1
     grid = EnergyGrid.from_edges(edges)
     channels = Channels(np.arange(n), edges[:-1], edges[1:])
     area = np.full(n, 100.0) if area is None else area
-    response = (
+    response = Response(
         ARF(grid=grid, area=area),
         RMF(grid=grid, channels=channels, redistribution=scipy.sparse.eye_array(n, format="csr")),
     )
     return Observation(
-        counts, channels, exposure=EXPOSURE, quality=quality, response=response, name="toy"
+        counts,
+        channels,
+        exposure=EXPOSURE,
+        quality=quality,
+        response=response,
+        name="toy",
+        **kwargs,
     )
 
 
@@ -76,6 +87,31 @@ def test_error_bars_are_the_poisson_interval():
 
     np.testing.assert_allclose(segments[:, 0, 1], lower)
     np.testing.assert_allclose(segments[:, 1, 1], upper)
+
+
+ERRORS = np.array([3.0, 1.0, 6.0, 2.0])
+
+
+def error_bars(ax) -> np.ndarray:
+    """The ``(lower, upper)`` ends of the y error bars."""
+    (bars,) = points(ax).lines[2][1:]  # the y error bars, after the x ones
+    segments = np.array(bars.get_segments())
+    return segments[:, 0, 1], segments[:, 1, 1]
+
+
+def test_error_bars_of_counts_with_errors_are_their_errors():
+    lower, upper = error_bars(plot_counts(toy(errors=ERRORS), y_type="counts"))
+
+    np.testing.assert_allclose(lower, COUNTS - ERRORS)
+    np.testing.assert_allclose(upper, COUNTS + ERRORS)
+
+
+def test_the_errors_of_merged_groups_add_in_quadrature():
+    lower, upper = error_bars(plot_counts(toy(errors=ERRORS), y_type="counts", grouping=2))
+    counts, errors = COUNTS.reshape(2, 2).sum(-1), np.sqrt(np.square(ERRORS).reshape(2, 2).sum(-1))
+
+    np.testing.assert_allclose(lower, counts - errors)
+    np.testing.assert_allclose(upper, counts + errors)
 
 
 def test_poisson_interval():
@@ -135,6 +171,27 @@ def test_merged_bins_stop_at_a_gap(kwargs, decreasing):
     np.testing.assert_allclose(np.nansum(values * np.diff(edges)) * EXPOSURE, total)
 
 
+@pytest.mark.parametrize("y_type, area", [("countrate", 1.0), ("photon_flux", 100.0)])
+def test_rates_divide_by_the_exposure_times_areascal(y_type, area):
+    """The expected counts carry the exposure × AREASCAL: so do the rates, as in XSPEC."""
+    areascal = np.array([1.0, 0.5, 2.0, 1.0])
+    ax = plot_counts(toy(areascal=areascal), y_type=y_type)
+
+    np.testing.assert_allclose(
+        points(ax).lines[0].get_ydata(), COUNTS / (EXPOSURE * areascal * area)
+    )
+
+
+def test_areascal_is_averaged_over_each_group():
+    grouping = np.array([[1, 1, 0, 0], [0, 0, 1, 1]])
+    observation = toy(areascal=np.array([1.0, 0.5, 2.0, 1.0]), grouping=grouping)
+    ax = plot_counts(observation, y_type="countrate")
+
+    np.testing.assert_allclose(
+        points(ax).lines[0].get_ydata(), np.array([10, 47]) / (EXPOSURE * np.array([0.75, 1.5]))
+    )
+
+
 def test_merged_density_divides_by_the_merged_width():
     ax = plot_counts(toy(), y_type="countrate_density", grouping=2)
 
@@ -149,6 +206,7 @@ def test_merged_photon_flux_averages_the_area():
 
     # The mean area over [1, 3] keV, weighted by width, is 150 cm².
     np.testing.assert_allclose(points(ax).lines[0].get_ydata()[0], 10 / (EXPOSURE * 150.0))
+    assert "ph" in ax.get_ylabel() and "ct" not in ax.get_ylabel()  # photons, not counts
 
 
 def test_min_counts_and_grouping_are_exclusive():
@@ -257,6 +315,18 @@ def test_residuals_of_expected_draws_add_the_poisson_variance():
     np.testing.assert_allclose(residual_values(ax), (COUNTS - mean) / np.sqrt(variance + mean))
 
 
+def test_residuals_of_counts_with_errors_divide_by_their_errors():
+    """As XSPEC's delchi: the data less the mean of the model, over the error of the data."""
+    draws = np.random.default_rng(4).normal([12.0, 1.0, 35.0, 8.0], ERRORS, size=(4000, 4))
+    ax = plot_residuals(toy(errors=ERRORS), draws)
+    residuals = (COUNTS - draws.mean(axis=0)) / ERRORS
+    lower, upper = error_bars(ax)
+
+    np.testing.assert_allclose(residual_values(ax), residuals)
+    np.testing.assert_allclose(lower, residuals - 1)
+    np.testing.assert_allclose(upper, residuals + 1)
+
+
 def test_ratio_residuals():
     expected = np.array([12.0, 1.0, 35.0, 8.0])
     ax = plot_residuals(toy(), expected, kind="ratio")
@@ -266,7 +336,7 @@ def test_ratio_residuals():
 
 
 def test_unknown_kind_of_residuals_raises():
-    with pytest.raises(ValueError, match="kind of residuals"):
+    with pytest.raises(ValueError, match="Unknown residuals"):
         plot_residuals(toy(), np.ones(4), kind="chi")
 
 
@@ -292,10 +362,6 @@ def test_labels_already_set_are_kept():
 
 
 # --- plot_ppc ------------------------------------------------------------------------
-
-
-def legend_texts(figure):
-    return [text.get_text() for text in figure.axes[0].get_legend().get_texts()]
 
 
 def test_ppc_figure(quick_result):
@@ -326,8 +392,6 @@ def test_ppc_into_one_axes_draws_no_residuals(quick_result):
 def test_ppc_needs_the_observation_among_several(quick_joint_result):
     with pytest.raises(ValueError, match="several observations"):
         plot_ppc(quick_joint_result)
-    with pytest.raises(ValueError, match="No observation 'EPIC'"):
-        plot_ppc(quick_joint_result, "EPIC")
 
     obs = quick_joint_result.observations["MOS1"]
     assert plot_ppc(quick_joint_result, obs).axes[0].get_title() == "MOS1"
@@ -350,31 +414,10 @@ def test_ppc_components_by_list(quick_result):
 
 def test_ppc_component_summed_as_asked(quick_result):
     """A curve asked twice under one label, or by overlapping names, is counted once."""
-    from jaxspec.plot import _predictive
-
-    parts, _ = _predictive._curves(
-        quick_result.model, "PN", {"src": "all", "src.powerlaw_1": "all"}
-    )
+    pn = quick_result.observations["PN"]
+    parts, _ = _predictive._curves(quick_result.model, pn, {"src": "all", "src.powerlaw_1": "all"})
 
     assert len(parts["all"]) == 2
-
-
-def test_ppc_unknown_component_names_the_closest(quick_result):
-    with pytest.raises(ValueError, match="Did you mean 'src.powerlaw_1'"):
-        plot_ppc(quick_result, components=["src.powerlaw1"])
-
-
-def test_ppc_of_every_observation_draws_the_names_that_reach_it(quick_bkg_result):
-    """The source reaches the three cameras, not the background spectrum; a name that
-    reaches no observation still raises."""
-    from jaxspec.plot import _predictive
-
-    figures = _predictive._plot_all(quick_bkg_result, components={"src.powerlaw_1": "PL"})
-
-    assert [fig.axes[0].get_title() for fig in figures] == list(quick_bkg_result.observations)
-    assert ["PL" in legend_texts(fig) for fig in figures] == [True, True, True, False]
-    with pytest.raises(ValueError, match="reaches any observation. Did you mean 'src.powerlaw_1'"):
-        _predictive._plot_all(quick_bkg_result, components=["src.powerlaw1"])
 
 
 def test_ppc_overlays_are_compiled_once_per_observation(quick_joint_result, monkeypatch):
@@ -386,50 +429,46 @@ def test_ppc_overlays_are_compiled_once_per_observation(quick_joint_result, monk
         result.model, "forward", lambda *a, **k: calls.append(1) or forward(*a, **k)
     )
 
-    plot_ppc(result, "PN", components=True)
+    pn, mos1 = result.observations["PN"], result.observations["MOS1"]
+    plot_ppc(result, pn, components=True)
     traced = len(calls)
-    plot_ppc(result, "PN", components=True)
+    plot_ppc(result, pn, components=True)
     assert traced > 0 and len(calls) == traced
-    plot_ppc(result, "MOS1", components=True)
+    plot_ppc(result, mos1, components=True)
     assert len(calls) == 2 * traced
 
 
 def test_ppc_overlays_of_an_observation_leave_the_others_out(observations):
     """With one source per observation, the components of one observation cost about a
     third of those of the three."""
-    from jaxspec.model.spectral import _BATCH
-    from jaxspec.plot import _predictive
-
     model = Model()
     posterior = {}
     for obs in observations:
         priors = {"alpha": dist.Uniform(0, 5), "norm": dist.LogUniform(1e-5, 1e-2)}
         model.add(obs, Powerlaw(**priors).named(f"src_{obs.name}"))
         posterior |= {f"src_{obs.name}.powerlaw_1.{k}": np.full((1, 8), 1e-3) for k in priors}
-    result = FitResult(model, az.from_dict(posterior=posterior))
+    result = FitResult(model, az.from_dict({"posterior": posterior}))
     values = {k: v.reshape(-1) for k, v in posterior.items()}
-
-    def flops(fn):
-        return fn.lower(values, model.arrays).compile().cost_analysis()["flops"]
 
     def everything(values, arrays):
         def one(v):
             return model.forward(v, arrays, components=True)
 
-        return jax.lax.map(one, values, batch_size=_BATCH)
+        return jax.lax.map(one, values, batch_size=BATCH)
 
-    _predictive._expected_counts(result, "PN")
-    one_observation = next(
-        f for key, f in model._compiled.items() if key[:2] == ("expected_counts", "PN")
-    )
-    assert flops(one_observation) < 0.5 * flops(jax.jit(everything))
+    result.expected.of(result.observations["PN"], components=True)
+    one_observation = model._compiled["expected_counts", ("PN",)][1]
+    flops = one_observation.lower(values, {}, model.arrays, ()).compile().cost_analysis()["flops"]
+    everything = jax.jit(everything).lower(values, model.arrays).compile().cost_analysis()
+    assert flops < 0.5 * everything["flops"]
 
 
 def test_ppc_background_is_what_is_named_so(quick_bkg_result):
     """The sources named as the background are drawn summed, and left out of the
     components."""
-    assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, "PN"))
-    legend = legend_texts(plot_ppc(quick_bkg_result, "PN", components=True, background="bkg"))
+    pn = quick_bkg_result.observations["PN"]
+    assert "Background" not in legend_texts(plot_ppc(quick_bkg_result, pn))
+    legend = legend_texts(plot_ppc(quick_bkg_result, pn, components=True, background="bkg"))
     assert "Background" in legend and "powerlaw_1 (bkg)" not in legend
     assert "powerlaw_1 (src)" in legend
 
@@ -442,12 +481,58 @@ def test_ppc_photon_flux_without_response_falls_back(observations):
     draws = model.prior_samples(num_samples=4)
     predictive = fakeit(model, draws)["bare"]
     inference_data = az.from_dict(
-        posterior={k: v[None] for k, v in draws.items()},
-        posterior_predictive={"observed.bare": predictive[None]},
+        {
+            "posterior": {k: v[None] for k, v in draws.items()},
+            "posterior_predictive": {"observed.bare": predictive[None]},
+        }
     )
-    fig = plot_ppc(FitResult(model, inference_data), "bare", y_type="photon_flux_density")
+    (fig,) = FitResult(model, inference_data).plot_ppc(y_type="photon_flux_density")
 
     assert fig.axes[0].get_ylabel().startswith("Count rate")
+
+
+def test_ppc_axes_show_each_part_to_a_hundredth_of_its_peak(observations):
+    """The axes go down to show a part to a hundredth of its peak: a power law ten times
+    fainter than the model, a broad line whose wings vanish; a line too faint to show
+    leaves them as they are."""
+    pn = observations[0]
+    free = {"alpha": dist.Uniform(0, 5), "norm": dist.LogUniform(1e-14, 1)}
+    line = {"El": dist.Uniform(1, 10), "sigma": dist.Uniform(0, 1), "norm": free["norm"]}
+    source = Powerlaw(**free) + Powerlaw(**free) + Gauss(**line) + Gauss(**line)
+    model = Model().add(pn, source.named("src"))
+    values = {
+        "powerlaw_1.alpha": 2.0, "powerlaw_1.norm": 1e-4, "powerlaw_2.alpha": 2.0,
+        "powerlaw_2.norm": 1e-5, "gauss_1.El": 6.4, "gauss_1.sigma": 0.3, "gauss_1.norm": 1e-5,
+        "gauss_2.El": 3.0, "gauss_2.sigma": 0.02, "gauss_2.norm": 1e-12,
+    }  # fmt: skip
+    draws = {f"src.{name}": np.full(4, value) for name, value in values.items()}
+    result = FitResult(
+        model,
+        az.from_dict(
+            {
+                "posterior": {k: v[None] for k, v in draws.items()},
+                "posterior_predictive": {"observed.PN": fakeit(model, draws)["PN"][None]},
+            }
+        ),
+    )
+
+    def drawn(components):
+        """The bottom of the axes, and the part drawn."""
+        ax = plot_ppc(result, pn, components=components).axes[0]
+        lines = [p for p in ax.patches if isinstance(p, StepPatch) and not p.get_fill()]
+        return ax.get_ylim()[0], lines[-1].get_data().values
+
+    def core(values):
+        """The values of a part down to a hundredth of its peak."""
+        return values[values >= np.nanmax(values) / 100]
+
+    alone, _ = drawn(False)
+    bottom, faint = drawn(["src.powerlaw_2"])
+    assert bottom <= core(faint).min() < alone
+    bottom, broad = drawn(["src.gauss_1"])
+    assert np.nanmin(broad[broad > 0]) < bottom <= core(broad).min()
+    assert bottom > np.nanmax(broad) / 10**3  # two decades, and the margins
+    assert drawn(["src.gauss_2"])[0] == alone
 
 
 @pytest.mark.parametrize(
@@ -462,21 +547,13 @@ def test_ppc_rejects_unknown_options(quick_result, kwargs, match):
 def test_parts_follow_the_contributions_of_forward(observations):
     """The labels ``plot_ppc`` selects by are those of ``forward(components=True)``, a
     background model in the source region included."""
-    import numpyro.distributions as dist
-
-    from conftest import background_of, source_model
-
-    from jaxspec.forward import Model
-    from jaxspec.model import Powerlaw
-    from jaxspec.plot._predictive import _parts
-
     pn = observations[0]
     bkg = background_of(pn)
     particles = Powerlaw(alpha=2.0, norm=dist.LogUniform(1e-8, 1e-3)).named("particles")
     model = Model().add(pn, source_model()).add(bkg, particles)
     model.add(pn, particles, pn.background_scale(bkg))
 
-    names, components = _parts(model, "PN")
+    names, components = _parts(model, pn)
     assert set(names) == {
         "src",
         "src.powerlaw_1",

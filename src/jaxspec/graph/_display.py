@@ -1,7 +1,7 @@
-"""Interactive treescope figures of what nodes hold: spectra and response matrices.
+"""Interactive treescope figures of the spectra and response matrices that nodes hold.
 
-They are arrayviz renderings, like treescope's figures of arrays: they zoom, and
-hovering or clicking a cell shows its value and its energies.
+These figures are arrayviz renderings, like the figures that treescope makes for arrays.
+They can be zoomed, and hovering or clicking a cell shows its value and its energies.
 """
 
 from __future__ import annotations
@@ -17,13 +17,14 @@ _BLUE, _WHITE = (31, 119, 180), (255, 255, 255)
 
 
 def spectrum(values, e_low, e_high, what: str, unit: str, *, mean=False, size=128, levels=96):
-    """A step plot of ``values`` per energy bin on a log scale, in increasing energy,
-    drawn as the outline of a histogram, or ``None`` if no value is positive.
+    """A step plot of ``values`` per energy bin, on a log scale and in increasing energy. The
+    plot is drawn as the outline of a histogram. The function returns ``None`` if no value
+    is positive.
 
-    Beyond ``size`` bins, consecutive bins are gathered between log-spaced energies and
-    their values summed, or averaged with ``mean``. Values that are not positive lie on a
-    bottom row of their own. Each bin spans a few columns, so that the line is thinner
-    than a bin.
+    When there are more than ``size`` bins, consecutive bins are gathered between
+    log-spaced energies. Their values are summed, or averaged with ``mean``. The values
+    that are not positive lie on a separate row at the bottom. Each bin spans a few
+    columns, so that the line is thinner than a bin.
     """
     import treescope
 
@@ -70,12 +71,12 @@ def spectrum(values, e_low, e_high, what: str, unit: str, *, mean=False, size=12
     return _captioned(caption, figure)
 
 
-def matrix(entries, e_low, e_high, c_low, c_high, *, size=128):
-    """The log10 of a sparse ``(channels, energies)`` matrix, averaged over blocks of
-    consecutive channels and energy bins cut at ``size`` log-spaced energies, or
-    ``None`` if it is empty."""
-    import treescope
-
+def blocks(entries, e_low, e_high, c_low, c_high, size: int):
+    """The mean of a sparse ``(channels, energies)`` matrix over blocks of consecutive
+    channels and energy bins. The blocks are cut at ``size`` log-spaced energies, and the
+    blocks of channels are in increasing energy. The function also returns the energies
+    that each block spans: ``(mean, (e_low, e_high), (c_low, c_high))``.
+    """
     entries = entries.tocoo()
     rows, cols = _log_blocks(c_high, size), _log_blocks(e_high, size)
     shape = (rows.max() + 1, cols.max() + 1)
@@ -84,9 +85,20 @@ def matrix(entries, e_low, e_high, c_low, c_high, *, size=128):
         weights=entries.data,
         minlength=shape[0] * shape[1],
     ).reshape(shape)
-    with np.errstate(divide="ignore", invalid="ignore"):
+    mean = summed / np.outer(np.bincount(rows), np.bincount(cols))
+    return mean, _block_bounds(cols, e_low, e_high), _block_bounds(rows, c_low, c_high)
+
+
+def matrix(entries, e_low, e_high, c_low, c_high, *, size=128):
+    """A figure of the log10 of a sparse ``(channels, energies)`` matrix. The matrix is
+    averaged over blocks of consecutive channels and energy bins, cut at ``size``
+    log-spaced energies. The function returns ``None`` if the matrix is empty."""
+    import treescope
+
+    mean, energies, channels = blocks(entries, e_low, e_high, c_low, c_high, size)
+    with np.errstate(divide="ignore"):
         # Highest channels first, so that channel energy increases upwards.
-        log = np.log10(summed / np.outer(np.bincount(rows), np.bincount(cols)))[::-1]
+        log = np.log10(mean)[::-1]
     finite = np.isfinite(log)
     if not finite.any():
         return None
@@ -99,10 +111,7 @@ def matrix(entries, e_low, e_high, c_low, c_high, *, size=128):
         around_zero=False,
         vmin=top - 6,
         vmax=top,
-        axis_item_labels={
-            0: _energies(*_block_bounds(rows, c_low, c_high))[::-1],
-            1: _energies(*_block_bounds(cols, e_low, e_high)),
-        },
+        axis_item_labels={0: _energies(*channels)[::-1], 1: _energies(*energies)},
         axis_labels={0: "channel energy", 1: "photon energy"},
         pixels_per_cell=3,
     )
@@ -111,11 +120,12 @@ def matrix(entries, e_low, e_high, c_low, c_high, *, size=128):
 
 
 def _step(rows, n_rows, width):
-    """The outline of a histogram whose bin ``i`` lies on row ``rows[i]`` (0 at the top) and
-    spans ``width`` columns: ``(bin of each column, cells of the outline)``.
+    """The outline of a histogram. Bin ``i`` of the histogram lies on row ``rows[i]`` (row 0
+    is at the top) and spans ``width`` columns. The function returns
+    ``(bin of each column, cells of the outline)``.
 
-    A bin is joined to the previous one by its first column, and the outline goes down to
-    the bottom row at both ends.
+    The first column of a bin joins this bin to the previous one, and the outline goes down
+    to the bottom row at both ends.
     """
     bins = np.arange(rows.size * width) // width
     level = rows[bins]
@@ -128,8 +138,8 @@ def _step(rows, n_rows, width):
 
 
 def _log_blocks(e_high, size: int) -> np.ndarray:
-    """The block of each bin, numbered from 0: consecutive bins gathered between ``size``
-    log-spaced energies, without empty block."""
+    """The block of each bin, numbered from 0. A block gathers the consecutive bins that lie
+    between two of the ``size`` log-spaced energies, and no block is empty."""
     cuts = np.geomspace(e_high[e_high > 0].min(), e_high.max(), size)
     return np.unique(np.searchsorted(cuts, e_high), return_inverse=True)[1]
 

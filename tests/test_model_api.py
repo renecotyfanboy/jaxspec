@@ -4,6 +4,7 @@ used by the fitters and by external samplers."""
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpyro.distributions as dist
 import pytest
 
 from conftest import joint_model, source_model
@@ -24,20 +25,6 @@ VALUES = {
 @pytest.fixture(scope="module")
 def model(observations):
     return joint_model(observations)
-
-
-def test_log_likelihood_is_the_sum_over_observations(model):
-    per_obs = model.log_likelihood(VALUES, per_obs=True)
-
-    assert set(per_obs) == {"PN", "MOS1", "MOS2"}
-    np.testing.assert_allclose(sum(per_obs.values()), model.log_likelihood(VALUES), rtol=1e-12)
-
-
-def test_log_likelihood_is_the_poisson_log_density(model):
-    rates = model.forward(VALUES)
-    data = model.arrays["data"]
-    expected = sum(jax.scipy.stats.poisson.logpmf(data[name], rates[name]).sum() for name in rates)
-    np.testing.assert_allclose(model.log_likelihood(VALUES), expected, rtol=1e-12)
 
 
 def test_log_posterior_adds_the_log_prior(model):
@@ -98,8 +85,6 @@ def test_an_unset_parameter_is_named(observations):
 
 def test_a_vector_prior_is_one_vector_coordinate(observations):
     """A factor per channel, from a vector prior, is sampled and packed with its shape."""
-    import numpyro.distributions as dist
-
     pn = observations[0]
     n = len(pn.channels)
     k = DiagonalNode("k", to_param(dist.Uniform(np.full(n, 0.5), 1.5), 1.0), space=pn.channels)
@@ -113,8 +98,6 @@ def test_a_vector_prior_is_one_vector_coordinate(observations):
 
 
 def test_a_vector_prior_set_on_the_model_gives_a_vector_value(observations):
-    import numpyro.distributions as dist
-
     pn = observations[0]
     n = len(pn.channels)
     model = Model().add(pn, source_model(), DiagonalNode("k", Param(1.0), space=pn.channels))

@@ -1,7 +1,7 @@
 # Data readers
 
-The readers of OGIP files. The observations, responses and energy grids used in a
-model are built from them in [`jaxspec.forward`](forward.md).
+`jaxspec.data` contains the readers of OGIP files. [`jaxspec.forward`](forward.md) uses
+these readers to build the observations, the responses and the energy grids of a model.
 
 ::: jaxspec.data.ogip
     options:

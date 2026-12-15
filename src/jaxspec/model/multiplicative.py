@@ -15,6 +15,7 @@ from ..util.online_storage import table_manager
 from .abc import MultiplicativeComponent
 
 __all__ = [
+    "Edge",
     "Expfac",
     "FDcut",
     "Gabs",
@@ -24,8 +25,6 @@ __all__ = [
     "Tbabs",
     "Tbpcf",
     "Wabs",
-    "Zedge",
-    "zTbabs",
 ]
 
 
@@ -33,9 +32,10 @@ __all__ = [
 def _load_xsect(filename: str) -> tuple[np.ndarray, np.ndarray]:
     """Load a photoelectric cross-section table as ``(energy, sigma)``.
 
-    Cached, so that each file is read once however many components use it (``Tbabs``,
-    ``zTbabs`` and ``Tbpcf`` share the Wilms table). Returns plain ``np.ndarray``s, shared
-    by identity across instances, so that an evaluation receives each table once.
+    The result is cached, so each file is read once, whatever the number of components that
+    use it (``Tbabs`` and ``Tbpcf`` share the Wilms table). The function returns plain
+    ``np.ndarray``s. The instances share these arrays by identity, so an evaluation receives
+    each table once.
     """
     table = Table.read(table_manager.fetch(filename))
     return (
@@ -96,7 +96,35 @@ class Expfac(MultiplicativeComponent):
         return jnp.where(energy >= E_c, 1.0 + A * jnp.exp(-f * energy), 1.0)
 
 
-class Tbabs(MultiplicativeComponent):
+class _TabulatedAbsorption(MultiplicativeComponent):
+    """Photoelectric absorption by the cross-sections of the table ``_table``."""
+
+    _table: ClassVar[str]
+    nh: Param = param(1.0)
+    _energy: np.ndarray = eqx.field(repr=False)
+    _sigma: np.ndarray = eqx.field(repr=False)
+
+    def __init__(self, *, nh=None, redshift=None, name=None):
+        self.redshift = redshift
+        self._energy, self._sigma = _load_xsect(self._table)
+        self.nh = nh
+        self.name = name
+
+    def _cross_section(self, energy):
+        """Return the cross-section at ``energy``. It is interpolated linearly inside the table
+        and extrapolated in log-log outside the table."""
+        inside = (energy >= self._energy[0]) & (energy <= self._energy[-1])
+        return jnp.where(
+            inside,
+            jnp.interp(energy, self._energy, self._sigma),
+            _interp_loglog(jnp.log(energy), self._energy, self._sigma),
+        )
+
+    def factor(self, energy, *, nh):
+        return jnp.exp(-nh * self._cross_section(energy))
+
+
+class Tbabs(_TabulatedAbsorption):
     r"""
     The Tuebingen-Boulder ISM absorption model. This model calculates the cross section for X-ray absorption by the ISM
     as the sum of the cross sections for X-ray absorption due to the gas-phase ISM, the grain-phase ISM,
@@ -111,83 +139,15 @@ class Tbabs(MultiplicativeComponent):
 
 
     !!! note
-        Abundances and cross-sections $\sigma$ can be found in Wilms et al. (2000).
-
+        The cross-sections $\sigma$ are the cross-sections of Wilms et al. (2000), computed
+        with the abundances of the same article (`abund wilm` in XSPEC). They do not change
+        with the abundance table that the rest of the model uses.
     """
 
-    nh: Param = param(1.0)
-    _energy: np.ndarray = eqx.field(repr=False)
-    _sigma: np.ndarray = eqx.field(repr=False)
+    _table = "xsect_tbabs_wilm.fits"
 
-    def __init__(self, *, nh=None, name=None):
-        self._energy, self._sigma = _load_xsect("xsect_tbabs_wilm.fits")
-        self.nh = nh
-        self.name = name
-
-    def factor(self, energy, *, nh):
-        sigma = _interp_loglog(jnp.log(energy), self._energy, self._sigma)
-        return jnp.exp(-nh * sigma)
-
-
-class zTbabs(MultiplicativeComponent):
-    r"""
-    The redshifted Tuebingen-Boulder ISM absorption model. See `Tbabs` for more details.
-    From Xspec manual:
-    This model assumes that 20% of the hydrogen is molecular
-    and that there is NO MATERIAL IN GRAINS.
-
-    $$
-        \mathcal{M}(E) = \exp^{-N_{\text{H}}\sigma(E)}
-    $$
-
-    !!! abstract "Parameters"
-        * $N_{\text{H}}$ (`nh`) $\left[\frac{\text{atoms}~10^{22}}{\text{cm}^2}\right]$ : Equivalent hydrogen column density
-        * $z$ (`z`) $\left[\text{dimensionless}\right]$ : Redshift
-
-
-    !!! note
-        Abundances and cross-sections $\sigma$ can be found in Wilms et al. (2000).
-
-    """
-
-    nh: Param = param(1.0)
-    z: Param = param(0.0)
-    _energy: np.ndarray = eqx.field(repr=False)
-    _sigma: np.ndarray = eqx.field(repr=False)
-
-    def __init__(self, *, nh=None, z=None, name=None):
-        self._energy, self._sigma = _load_xsect("xsect_tbabs_wilm.fits")
-        self.nh = nh
-        self.z = z
-        self.name = name
-
-    def factor(self, energy, *, nh, z):
-        sigma = _interp_loglog(jnp.log(energy) + jnp.log1p(z), self._energy, self._sigma)
-        return jnp.exp(-nh * sigma)
-
-
-class _TabulatedAbsorption(MultiplicativeComponent):
-    """Photoelectric absorption by the cross-sections of the table ``_table``, interpolated
-    linearly inside it and extrapolated in log-log outside it."""
-
-    _table: ClassVar[str]
-    nh: Param = param(1.0)
-    _energy: np.ndarray = eqx.field(repr=False)
-    _sigma: np.ndarray = eqx.field(repr=False)
-
-    def __init__(self, *, nh=None, name=None):
-        self._energy, self._sigma = _load_xsect(self._table)
-        self.nh = nh
-        self.name = name
-
-    def factor(self, energy, *, nh):
-        inside = (energy >= self._energy[0]) & (energy <= self._energy[-1])
-        sigma = jnp.where(
-            inside,
-            jnp.interp(energy, self._energy, self._sigma),
-            _interp_loglog(jnp.log(energy), self._energy, self._sigma),
-        )
-        return jnp.exp(-nh * sigma)
+    def _cross_section(self, energy):
+        return _interp_loglog(jnp.log(energy), self._energy, self._sigma)
 
 
 class Phabs(_TabulatedAbsorption):
@@ -197,6 +157,11 @@ class Phabs(_TabulatedAbsorption):
     !!! abstract "Parameters"
         * $N_{\text{H}}$ (`nh`) $\left[\frac{\text{atoms}~10^{22}}{\text{cm}^2}\right]$ : Equivalent hydrogen column density
 
+    !!! note
+        This component uses the cross-sections of the phabs model of XSPEC, computed with the
+        abundances of Asplund et al. (2009). These abundances correspond to `abund aspl` in
+        XSPEC, which is not its default (`angr`). As a result, the same $N_{\text{H}}$ absorbs
+        less below 2 keV than with the defaults of XSPEC.
     """
 
     _table = "xsect_phabs_aspl.fits"
@@ -208,6 +173,12 @@ class Wabs(_TabulatedAbsorption):
 
     ??? abstract "Parameters"
         * $N_{\text{H}}$ (`nh`) $\left[\frac{\text{atoms}~10^{22}}{\text{cm}^2}\right]$ : Equivalent hydrogen column density
+
+    !!! note
+        The table was computed with the abundances of Anders & Grevesse (1989), which
+        correspond to `abund angr` in XSPEC. However, the wabs model of XSPEC ignores `abund`
+        and keeps the abundances of Morrison & McCammon (1983), which come from Anders &
+        Ebihara (1982).
     """
 
     _table = "xsect_wabs_angr.fits"
@@ -228,8 +199,15 @@ class Gabs(MultiplicativeComponent):
         * $E_0$ (`E0`) $\left[\text{keV}\right]$ : Absorption center
 
     !!! note
-        The optical depth at line center is $\tau/(\sqrt{2 \pi} \sigma)$.
+        The optical depth at line center is $\tau/(\sqrt{2 \pi} \sigma)$ when
+        $E_0 \gg \sigma$. The profile is normalised over $E > 0$, so this depth is larger
+        when the line is close to $E = 0$.
 
+    In each bin, the factor is computed from the mean optical depth over the bin. A line that
+    is narrower than a bin therefore keeps its whole depth. This is exact for a shallow line.
+    For a deep line that is narrower than a bin, the equivalent width is slightly too large
+    (+5 to +15 % for a depth of 0.8 at the centre of the line). A width $\sigma \leq 0$ gives
+    a delta line: its whole depth is in the bin such that $E_\min \leq E_0 < E_\max$.
     """
 
     tau: Param = param(1.0)
@@ -246,6 +224,23 @@ class Gabs(MultiplicativeComponent):
 
     def factor(self, energy, *, tau, sigma, E0):
         return jnp.exp(-tau * self.g(energy, sigma=sigma, E0=E0))
+
+    def _factor(self, bins, values, n_points=2):
+        # The mean of the profile over each bin, from its integral: a line between the
+        # bounds of a bin, which `factor` reads, is not missed.
+        bins, values, _ = self._rest_frame(bins, values)
+        tau, sigma, E0 = values["tau"], values["sigma"], values["E0"]
+        is_delta = sigma <= 0
+        safe = jnp.where(is_delta, 1.0, sigma)  # keeps the unused branch finite
+
+        def below(energy):  # the share of the line under `energy`, normalised over E > 0
+            return jnp.where(
+                is_delta, energy > E0, jsp.ndtr((energy - E0) / safe) / jsp.ndtr(E0 / safe)
+            )
+
+        width = bins.e_high - bins.e_low
+        depth = tau * bins.difference(below) / jnp.where(width > 0, width, 1.0)
+        return jnp.where(width > 0, jnp.exp(-depth), 0.0)
 
 
 class Highecut(MultiplicativeComponent):
@@ -270,32 +265,30 @@ class Highecut(MultiplicativeComponent):
         return jnp.exp(jnp.minimum(Ec - energy, 0.0) / Ef)
 
 
-class Zedge(MultiplicativeComponent):
+class Edge(MultiplicativeComponent):
     r"""
-    A redshifted absorption edge model.
+    An absorption edge model.
 
     $$
-        \mathcal{M}(E) = \begin{cases} \exp \left( -D \left(\frac{E(1+z)}{E_c}\right)^{-3} \right)
-        & \text{if $E(1+z) \geq E_c$}\\ 1 & \text{if $E(1+z) < E_c$}\end{cases}
+        \mathcal{M}(E) = \begin{cases} \exp \left( -D \left(\frac{E}{E_c}\right)^{-3} \right)
+        & \text{if $E \geq E_c$}\\ 1 & \text{if $E < E_c$}\end{cases}
     $$
 
     !!! abstract "Parameters"
         * $E_c$ (`Ec`) $\left[\text{keV}\right]$ : Threshold energy
         * $D$ (`D`) $\left[\text{dimensionless}\right]$ : Absorption depth at the threshold
-        * $z$ (`z`) $\left[\text{dimensionless}\right]$ : Redshift
     """
 
     Ec: Param = param(1.0)
     D: Param = param(1.0)
-    z: Param = param(0.0)
 
-    def factor(self, energy, *, Ec, D, z):
+    def factor(self, energy, *, Ec, D):
         # A safe ratio keeps the unused branch, and so the gradients, finite.
-        x = energy * (1 + z) / Ec
+        x = energy / Ec
         return jnp.where(x < 1.0, 1.0, jnp.exp(-D / jnp.maximum(x, 1.0) ** 3))
 
 
-class Tbpcf(MultiplicativeComponent):
+class Tbpcf(Tbabs):
     r"""
     Partial covering model using the Tuebingen-Boulder ISM absorption model (for more details, see `Tbabs`).
 
@@ -308,24 +301,19 @@ class Tbpcf(MultiplicativeComponent):
         * $f$ (`f`) $\left[\text{dimensionless}\right]$ : Partial covering fraction, ranges between 0 and 1
 
     !!! note
-        Abundances and cross-sections $\sigma$ can be found in Wilms et al. (2000).
-
+        The cross-sections $\sigma$ are the cross-sections of Wilms et al. (2000), computed
+        with the abundances of the same article (`abund wilm` in XSPEC). They do not change
+        with the abundance table that the rest of the model uses.
     """
 
-    nh: Param = param(1.0)
     f: Param = param(0.2)
-    _energy: np.ndarray = eqx.field(repr=False)
-    _sigma: np.ndarray = eqx.field(repr=False)
 
-    def __init__(self, *, nh=None, f=None, name=None):
-        self._energy, self._sigma = _load_xsect("xsect_tbabs_wilm.fits")
-        self.nh = nh
+    def __init__(self, *, nh=None, f=None, redshift=None, name=None):
+        super().__init__(nh=nh, redshift=redshift, name=name)
         self.f = f
-        self.name = name
 
     def factor(self, energy, *, nh, f):
-        sigma = _interp_loglog(jnp.log(energy), self._energy, self._sigma)
-        return f * jnp.exp(-nh * sigma) + (1.0 - f)
+        return f * jnp.exp(-nh * self._cross_section(energy)) + (1.0 - f)
 
 
 class FDcut(MultiplicativeComponent):

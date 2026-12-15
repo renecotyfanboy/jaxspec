@@ -32,7 +32,7 @@ jobs:
               - 'src/**'
               - 'tests/**'
               - 'pyproject.toml'
-              - 'environment-xspec.yml'
+              - 'uv.lock'
               - '.github/workflows/**'
 
   lint:
@@ -50,19 +50,45 @@ jobs:
       - name: Ruff format check
         run: uvx ruff@0.8.4 format --check src tests
 
+  pages:
+    # Read the Docs builds the committed pages of the notebooks: they must be those
+    # scripts/render_notebooks.py writes from them. The fast tests check it too, but
+    # `changes` leaves `docs/` out: this job runs on every change, with Python alone.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write the pages of the notebooks again
+        run: python scripts/render_notebooks.py
+      - name: Check that they are the committed ones
+        run: |
+          git add --all docs
+          git diff --cached --exit-code --stat
+
   fast-tests:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every Python of requires-python; the full tests run on the first alone.
+        python-version: ["3.12", "3.13", "3.14"]
+    env:
+      # uv would take any Python of .python-version it finds first.
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
     - uses: actions/checkout@v4
 
-    - name: Set up Python 3.12
+    - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
       with:
-        python-version: "3.12"
+        python-version: ${{ matrix.python-version }}
 
     - name: Install uv
       uses: astral-sh/setup-uv@v5
@@ -70,48 +96,40 @@ jobs:
     - name: Install dependencies
       # --frozen: install exactly what uv.lock records. Without it CI re-resolves on
       # every run and an upstream release can redden a branch with no local change.
-      run: uv sync --all-groups --frozen
+      # The test group alone: the docs and dev groups are not needed to run pytest.
+      run: uv sync --frozen --no-default-groups --group test
 
     - name: Run fast tests
-      # tests/test_apec.py is excluded CI-wide: its XSPEC side needs the 1.2 GB apec
-      # model-data tables. Run it locally.
-      run: uv run pytest -m "not slow" --ignore=tests/test_apec.py
+      # tests/test_apec.py is left to local runs: it fetches the 88 MB APEC table, and
+      # skips itself without it. --no-sync: `uv run` would install the default groups.
+      run: uv run --no-sync pytest -m "not slow" --ignore=tests/test_apec.py
 
   full-tests:
     runs-on: ubuntu-latest
     needs: [changes, fast-tests]
     if: needs.changes.outputs.code == 'true'
-    # The background-model tests alone take ~35 min; without a cap a hang burns the
-    # 6 h GitHub default.
+    # Without a cap, a hang burns the 6 h GitHub default.
     timeout-minutes: 120
 
     steps:
     - uses: actions/checkout@v5
 
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
     - name: Install uv
       uses: astral-sh/setup-uv@v6
 
-    - name: Set up micromamba with xspec environment
-      uses: mamba-org/setup-micromamba@v2
-      with:
-        environment-file: environment-xspec.yml
-        cache-environment: true
-        cache-downloads: true
-
-    - name: Install jaxspec and test dependencies
-      # --inexact: prevent uv from uninstalling HEASOFT / XSPEC's packaages
-      run: |
-        export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
-        uv sync --group test --frozen --inexact
-      shell: micromamba-shell {0}
+    - name: Install dependencies
+      run: uv sync --frozen --no-default-groups --group test
 
     - name: Run full test suite
-      # --no-sync: the environment was fully synced by the step above
+      # Same exclusion as the fast tests; --no-sync, as there.
       run: |
-        export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
         uv run --no-sync pytest --cov jaxspec --cov-report xml:coverage-full.xml \
           --ignore=tests/test_apec.py
-      shell: micromamba-shell {0}
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5

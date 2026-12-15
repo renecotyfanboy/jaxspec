@@ -1,4 +1,5 @@
-"""Tests for :mod:`jaxspec.model._energy_bins`: the shared-point layout of energy bins."""
+"""The shared-point layout of energy bins (``jaxspec.graph.space.EnergyBins``), and the
+fluxes and factors of the components evaluated on it."""
 
 import jax
 import jax.numpy as jnp
@@ -11,7 +12,7 @@ from test_tabulated import write_table
 from jaxspec.graph.param import Param, param
 from jaxspec.graph.space import EnergyBins, is_contiguous, redistribute
 from jaxspec.model import additive, multiplicative
-from jaxspec.model.abc import AdditiveComponent, MultiplicativeComponent, _overrides
+from jaxspec.model.abc import AdditiveComponent, MultiplicativeComponent
 from jaxspec.model.additive import Additiveconstant, Gauss, Powerlaw
 from jaxspec.model.spectral import SpectralModel
 from jaxspec.model.tabulated import ATable, ETable, MTable
@@ -191,17 +192,19 @@ def test_default_integrated_continuum_differences_the_primitive(e_low, e_high):
 @pytest.mark.parametrize("n_points", [2, 5, 30])
 def test_primitive_energy_flux_splits_bins(n_points):
     """Each bin is split in n_points - 1 sub-bins, weighted by their mid energies."""
-    got = _make_toy(cumulative=True).energy_flux(E_LOW, E_HIGH, n_points=n_points)
+    model = _make_toy(cumulative=True).named("toy")
+    got = model.integrated_flux(0.5, 1.5, energy=True, n_points=n_points, n_grid=3)
 
-    sub = np.linspace(E_LOW, E_HIGH, n_points, axis=-1)
-    expected = np.sum(3.0 * np.log(sub[:, 1:] / sub[:, :-1]) * (sub[:, 1:] + sub[:, :-1]) / 2, -1)
-    np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-12)
+    sub = np.linspace(0.5, 1.5, 3 * (n_points - 1) + 1)
+    expected = np.sum(3.0 * np.log(sub[1:] / sub[:-1]) * (sub[1:] + sub[:-1]) / 2)
+    np.testing.assert_allclose(float(got), expected, rtol=1e-12)
 
 
 def test_primitive_energy_flux_converges_on_a_wide_bin():
     """A single wide bin gets the exact energy flux once split finely enough."""
     params = {"powerlaw_1.alpha": 2.0, "powerlaw_1.norm": 1.0}
-    flux = Powerlaw().energy_flux(0.5, 1.5, params=params, n_points=10_000)
+    model = Powerlaw().named("m")
+    flux = model.integrated_flux(0.5, 1.5, params=params, energy=True, n_points=10_000, n_grid=1)
     np.testing.assert_allclose(float(flux), np.log(3.0), rtol=1e-8)
 
 
@@ -233,28 +236,21 @@ def _per_bin_photon_flux(component, e_low, e_high, n_points):
     return continuum + component.integrated_continuum(e_low, e_high, **v)
 
 
-def _per_bin_energy_flux(component, e_low, e_high, n_points):
-    v = _defaults(component)
-    energy = jnp.linspace(e_low, e_high, n_points, axis=-1)
-    continuum = jsp.integrate.trapezoid(
-        component.continuum(energy, **v) * energy**2, jnp.log(energy), axis=-1
-    )
-    return continuum + component.integrated_continuum(e_low, e_high, **v) * (e_high + e_low) / 2.0
-
-
 GRIDS = {
     "contiguous": (jnp.asarray(E_LOW), jnp.asarray(E_HIGH)),
     "gap": tuple(jnp.asarray(x) for x in _gapped()),
     "unsorted": (jnp.asarray(E_LOW[::-1]), jnp.asarray(E_HIGH[::-1])),
     "zero-width": (jnp.array([0.5, 1.0, 1.0, 2.0]), jnp.array([1.0, 1.0, 2.0, 2.0])),
     "scalar": (jnp.asarray(0.5), jnp.asarray(1.5)),
-    "2-D": (jnp.stack([E_LOW, 1.1 * E_LOW]), jnp.stack([E_HIGH, 1.1 * E_HIGH])),
 }
+# The grids whose bins share bounds: on the others, the library evaluates bin by bin, as
+# the references below do, so comparing them would test nothing.
+SHARED = ["contiguous", "zero-width"]
 ADDITIVE = {name: getattr(additive, name) for name in additive.__all__ if name != "APEC"}
 
 
 @pytest.mark.parametrize("n_points", [2, 5])
-@pytest.mark.parametrize("grid", GRIDS)
+@pytest.mark.parametrize("grid", SHARED)
 @pytest.mark.parametrize("name", sorted(ADDITIVE))
 def test_additive_flux_matches_per_bin_evaluation(name, grid, n_points):
     """Sharing bounds changes nothing but the cost, for every registered component."""
@@ -267,15 +263,6 @@ def test_additive_flux_matches_per_bin_evaluation(name, grid, n_points):
         rtol=1e-13,
         atol=0,
     )
-    # A primitive's energy flux splits each bin into n_points - 1 sub-bins (see
-    # test_primitive_energy_flux_splits_bins), which the per-bin formula only matches at 2.
-    if n_points == 2 or not _overrides(component, "cumulative_continuum"):
-        np.testing.assert_allclose(
-            np.asarray(component.energy_flux(e_low, e_high, n_points=n_points)),
-            np.asarray(_per_bin_energy_flux(component, e_low, e_high, n_points)),
-            rtol=1e-13,
-            atol=0,
-        )
 
 
 # --- Built-in primitives ---------------------------------------------------------------
@@ -400,20 +387,25 @@ def test_subclass_redefining_integrated_continuum_replaces_the_primitive():
 
 
 def _per_bin_factor(component, e_low, e_high, n_points):
-    """The per-bin reference average of a multiplicative factor."""
+    """The per-bin reference average of a multiplicative factor: its mean in energy."""
     energy = jnp.linspace(e_low, e_high, n_points, axis=-1)
-    factor = component.factor(energy, **_defaults(component))
+    factor = jnp.broadcast_to(component.factor(energy, **_defaults(component)), energy.shape)
     bin_width = e_high - e_low
     safe_width = jnp.where(bin_width > 0, bin_width, 1.0)
-    avg = jsp.integrate.trapezoid(factor * energy, jnp.log(energy), axis=-1) / safe_width
+    avg = jsp.integrate.trapezoid(factor, energy, axis=-1) / safe_width
     return jnp.where(bin_width > 0, avg, 0.0)
 
 
-MULTIPLICATIVE = {name: getattr(multiplicative, name) for name in multiplicative.__all__}
+# The components the engine averages: Gabs averages its optical depth itself (test_models).
+MULTIPLICATIVE = {
+    name: component
+    for name in multiplicative.__all__
+    if (component := getattr(multiplicative, name))._factor is MultiplicativeComponent._factor
+}
 
 
 @pytest.mark.parametrize("n_points", [2, 5])
-@pytest.mark.parametrize("grid", GRIDS)
+@pytest.mark.parametrize("grid", SHARED)
 @pytest.mark.parametrize("name", sorted(MULTIPLICATIVE))
 def test_factor_matches_per_bin_evaluation(name, grid, n_points):
     component = MULTIPLICATIVE[name]()
@@ -424,6 +416,12 @@ def test_factor_matches_per_bin_evaluation(name, grid, n_points):
         rtol=1e-13,
         atol=0,
     )
+
+
+def test_a_constant_factor_is_itself_on_a_wide_bin():
+    bins = EnergyBins(jnp.asarray([1.0]), jnp.asarray([2.0]))
+    factor = multiplicative.MultiplicativeConstant()._factor(bins, {"norm": 0.7})
+    np.testing.assert_allclose(np.asarray(factor), 0.7, rtol=1e-14)
 
 
 def test_factor_evaluates_once_per_distinct_point():
@@ -441,7 +439,7 @@ def test_factor_evaluates_once_per_distinct_point():
 
 
 @pytest.mark.parametrize("table", ["mtable", "etable"])
-@pytest.mark.parametrize("grid", ["contiguous", "gap", "unsorted", "zero-width", "scalar"])
+@pytest.mark.parametrize("grid", SHARED)
 def test_table_factor_matches_per_bin_evaluation(tmp_path, table, grid):
     """Shared bounds give the same table averages as the per-bin evaluation."""
     edges = np.geomspace(0.2, 15.0, 41)

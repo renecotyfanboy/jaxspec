@@ -22,8 +22,8 @@ table_manager = pooch.create(
         "example_data/NGC7793_ULX4/PN.rmf": "sha256:91ba9ef82da8b9f73e6a799dfe097b87c68a7020ac6c5aa0dcd4067bf9cb4287",
         "example_data/NGC7793_ULX4/MOS2.arf": "sha256:a126ff5a95a5f4bb93ed846944cf411d6e1c448626cb73d347e33324663d8b3f",
         "example_data/NGC7793_ULX4/PNbackground_spectrum.fits": "sha256:55e017e0c19b324245fef049dff2a7a2e49b9a391667ca9c4f667c4f683b1f49",
-        "example_data/4U1538_52/PN_pulses.zip": "sha256:eea32a45bc3fcc9206524d2fc6b8e42b17aace6f2b4fff1bcacaecfb89a8fcfb",
-        "example_data/A85_XRISM/A85_resolve.zip": "sha256:39f4f733d041fec024e78e673a0838ecd145635459a3ece4a85534545e460c10",
+        "example_data/4U1538_52/PN_pulses.zip": "sha256:38b4b3137a1cdde228de7935cae41de39847a04b5494e61dd8de1309de688e37",
+        "example_data/Perseus_XRISM/Perseus_resolve.zip": "sha256:7799c976ad8462bd754e13e4e7d8b72a1e8d36294ac9b1a868f29c9a78468705",
     },
     retry_if_failed=10,
 )

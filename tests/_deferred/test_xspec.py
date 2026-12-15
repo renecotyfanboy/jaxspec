@@ -109,7 +109,10 @@ def test_flux_computation():
     )
 
     eflux_jaxspec = (
-        Powerlaw().energy_flux(e_low=0.5, e_high=1.5, params=pl_params, n_points=10_000) * factor
+        Powerlaw()
+        .named("m")
+        .integrated_flux(0.5, 1.5, params=pl_params, energy=True, n_points=10_000, n_grid=1)
+        * factor
     )
 
     assert np.isclose(

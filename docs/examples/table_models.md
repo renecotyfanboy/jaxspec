@@ -2,7 +2,7 @@
 
 Some models are too expensive to evaluate on the fly and ship as a grid of
 precomputed spectra. XSPEC reads those through `atable{file}`, `mtable{file}`
-and `etable{file}`; `jaxspec` reads the same [OGIP 92-009](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/general/ogip_92_009/ogip_92_009.html)
+and `etable{file}`, and `jaxspec` reads the same [OGIP 92-009](https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/general/ogip_92_009/ogip_92_009.html)
 FITS files with [`ATable`][jaxspec.model.tabulated.ATable],
 [`MTable`][jaxspec.model.tabulated.MTable] and
 [`ETable`][jaxspec.model.tabulated.ETable]. The interpolation is written in
@@ -10,7 +10,7 @@ JAX, so a table model is differentiable and vmappable like any other component.
 
 ## Loading a table
 
-Table models need a file path, so they are not part of the component registry:
+A table model takes the path of its file, and is imported from `jaxspec.model.tabulated`:
 
 ```python
 from jaxspec.model.tabulated import ATable
@@ -27,14 +27,15 @@ reflionx.table_parameters
 # {'Fe_solar': 'Fe/solar', 'Gamma': 'Gamma', 'Xi': 'Xi'}
 ```
 
-Keys are the parameter names, values the original FITS names. `ATable` adds `norm`,
-`z` and `escale` appear when the header declares `REDSHIFT` or `ESCALE`.
+The keys are the parameter names, and the values are the original FITS names. `ATable`
+also adds a `norm` parameter. The `z` and `escale` parameters are added when the header
+declares `REDSHIFT` or `ESCALE`.
 
 ## Fitting with a table model
 
-A table component composes with `*` and `+` like any other. Its parameters, including
-the ones read from the file, are set as keyword arguments, and every free parameter
-needs a prior:
+A table component can be combined with `*` and `+` like any other component. Its
+parameters, including the ones read from the file, are set as keyword arguments. Every
+free parameter needs a prior.
 
 ```python
 import numpyro.distributions as dist
@@ -97,9 +98,10 @@ the arrays the fit carries:
 atable = ATable("/path/to/reflionx.mod", energy_band=(0.01, 20.0))
 ```
 
-The band must cover the energy grid of the response, not just the fit band: the
-model is evaluated on every energy the response folds into channels (0.05 to 16
-keV for EPIC-pn). Evaluating a cropped table beyond its band raises an error.
+The band must cover the whole energy grid of the response, and not only the band
+used for the fit. The model is indeed evaluated on every energy that the response folds into channels
+(0.05 to 16 keV for EPIC-pn). If a cropped table is evaluated outside its band, an
+error is raised.
 Cropped copies are cached and shared between instances. Leave margin when `z` or
 `escale` are free: bins falling outside the retained range contribute zero flux.
 
@@ -114,9 +116,9 @@ from jaxspec.model.tabulated import ETable
 src = (ETable("/path/to/absorption.mod") * Powerlaw()).named("src")
 ```
 
-Neither takes a `norm`. An additive table's bins are redistributed
-proportionally to overlap; a multiplicative table's are averaged over the bin
-width. Bins outside the tabulated energies use the file's `LOELIMIT` /
+Neither of them takes a `norm`. The bins of an additive table are redistributed
+proportionally to their overlap with the energy bins of the model, while the bins of a
+multiplicative table are averaged over the bin width. Bins outside the tabulated energies use the file's `LOELIMIT` /
 `HIELIMIT` when present, 1.0 otherwise.
 
 ## Differences from XSPEC

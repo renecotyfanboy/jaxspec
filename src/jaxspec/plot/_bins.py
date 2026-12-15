@@ -1,8 +1,8 @@
-"""The groups of an observation as the plots display them.
+"""The groups of an observation, as the plots display them.
 
-Its groups on an energy, wavelength or frequency axis, merged for display with
-``min_counts`` or ``grouping`` (never across a gap), and its counts turned into the
-quantity of ``y_type``.
+The groups are placed on an energy, wavelength or frequency axis. They can be merged for
+display with ``min_counts`` or ``grouping``, but never across a gap. The counts are
+converted to the quantity of ``y_type``.
 """
 
 from __future__ import annotations
@@ -26,16 +26,16 @@ _Y_TYPES = {
     "counts": ("Counts", u.ct),
     "countrate": ("Count rate", u.ct / u.s),
     "countrate_density": ("Count rate", u.ct / u.s),
-    "photon_flux": ("Photon flux", u.ct / u.cm**2 / u.s),
-    "photon_flux_density": ("Photon flux", u.ct / u.cm**2 / u.s),
+    "photon_flux": ("Photon flux", u.ph / u.cm**2 / u.s),
+    "photon_flux_density": ("Photon flux", u.ph / u.cm**2 / u.s),
 }
 _X_LABELS = {"length": "Wavelength", "energy": "Energy", "frequency": "Frequency"}
 
 
 def _validate_x_unit(x_unit: u.Unit) -> str:
-    """The axis label of ``x_unit``, which must be a length, an energy or a frequency.
+    """Return the axis label of ``x_unit``, which must be a length, an energy or a frequency.
 
-    The physical type is checked explicitly: the spectral equivalencies also convert
+    The physical type is checked explicitly, because the spectral equivalencies also convert
     other types, such as wavenumbers.
     """
     label = next((lbl for pt, lbl in _X_LABELS.items() if x_unit.physical_type == pt), None)
@@ -47,12 +47,23 @@ def _validate_x_unit(x_unit: u.Unit) -> str:
     return label
 
 
-def _starts(counts, breaks, min_counts, grouping):
-    """The first group of each displayed bin, or ``None`` when groups are not merged.
+def _y_label(y_type: str, x_unit: u.Unit) -> str:
+    """The axis label of the quantity of ``y_type``. A density is given per ``x_unit``."""
+    name, unit = _Y_TYPES[y_type]
+    if y_type == "counts":
+        return name
+    if y_type.endswith("_density"):
+        unit = unit / x_unit
+    return f"{name} [{unit:latex_inline}]"
 
-    ``min_counts`` merges adjacent groups until each bin has this many counts (a short tail
-    joins the bin before), ``grouping`` merges them by that many. A bin never spans one of
-    ``breaks``, the groups that start a new run (after a gap).
+
+def _starts(counts, breaks, min_counts, grouping):
+    """The first group of each displayed bin, or ``None`` when the groups are not merged.
+
+    ``min_counts`` merges adjacent groups until each bin has at least this number of counts.
+    At the end of a run, a last bin with fewer counts joins the bin before it. ``grouping``
+    merges the groups by this number. A bin never spans one of ``breaks``, which are the
+    groups that start a new run (after a gap).
     """
     if min_counts is not None and grouping is not None:
         raise ValueError("min_counts and grouping are mutually exclusive")
@@ -76,7 +87,7 @@ def _starts(counts, breaks, min_counts, grouping):
 
 def _group_area(observation: Observation) -> np.ndarray:
     """The effective area averaged over the energies of each group, in cm², without the
-    redistribution (the column sums of the RMF when there is no ARF)."""
+    redistribution. When there is no ARF, the area is the sum of each column of the RMF."""
     response = observation.response
     if response is None:
         raise ValueError(
@@ -94,9 +105,17 @@ def _group_area(observation: Observation) -> np.ndarray:
     return np.asarray(inside) / (groups.e_max - groups.e_min)
 
 
+def _group_areascal(observation: Observation) -> np.ndarray:
+    """AREASCAL averaged over the channels of each group. The expected counts include the
+    exposure × AREASCAL, and so does the rate that XSPEC plots."""
+    grouping = observation.grouping.sparse  # one row per group: a 1 per channel
+    return (grouping @ observation.areascal) / grouping.sum(axis=1)
+
+
 @dataclass(frozen=True)
 class _Bins:
-    """The groups of an observation as displayed: merged, in increasing ``x_unit``."""
+    """The groups of an observation as they are displayed: merged, and sorted by increasing
+    ``x_unit``."""
 
     #: The number of groups of the observation.
     size: int
@@ -109,7 +128,8 @@ class _Bins:
     #: The displayed bins in increasing ``x_unit``.
     order: np.ndarray
     x_unit: u.Unit
-    y_type: str
+    x_label: str
+    y_label: str
 
     def counts(self, counts) -> np.ndarray:
         """Counts per group (last axis) summed over each displayed bin."""
@@ -122,9 +142,16 @@ class _Bins:
             counts = np.add.reduceat(counts, self.starts, axis=-1)
         return counts[..., self.order]
 
+    def errors(self, errors) -> np.ndarray | None:
+        """The errors of the counts in each displayed bin, computed from the errors per group.
+        The errors of merged groups are added in quadrature. None gives None (counts with a
+        Poisson likelihood)."""
+        return None if errors is None else np.sqrt(self.counts(np.square(errors)))
+
     def gapped(self, values, baseline):
-        """``(values, edges, baseline)`` for stairs, a gap between two bins being a bin of
-        NaN (drawn empty). A baseline is kept finite, since NaN ones spoil the limits."""
+        """Return ``(values, edges, baseline)`` for stairs. A gap between two bins becomes a
+        bin of NaN, which is drawn empty. The baseline is kept finite, because a NaN
+        baseline spoils the limits of the axis."""
         edges = np.append(self.low, self.high[-1])
         gaps = np.flatnonzero(~np.isclose(self.low[1:], self.high[:-1], rtol=1e-6, atol=0)) + 1
         edges = np.insert(edges, gaps, self.high[gaps - 1])
@@ -132,17 +159,6 @@ class _Bins:
         if baseline is not None:
             baseline = np.insert(baseline, gaps, baseline[gaps - 1], axis=-1)
         return values, edges, baseline
-
-    def y_label(self) -> str:
-        name, unit = _Y_TYPES[self.y_type]
-        if self.y_type == "counts":
-            return name
-        if self.y_type.endswith("_density"):
-            unit = unit / self.x_unit
-        return f"{name} [{unit:latex_inline}]"
-
-    def x_label(self) -> str:
-        return f"{_validate_x_unit(self.x_unit)} [{self.x_unit:latex_inline}]"
 
 
 def _display_bins(
@@ -156,13 +172,15 @@ def _display_bins(
     if y_type not in _Y_TYPES:
         raise ValueError(f"Unknown y_type: {y_type!r}. Must be one of {list(_Y_TYPES)}.")
     x_unit = u.Unit(x_unit)
-    _validate_x_unit(x_unit)
+    x_label = f"{_validate_x_unit(x_unit)} [{x_unit:latex_inline}]"
+    y_label = _y_label(y_type, x_unit)
     groups = observation.groups
     bounds = [(e * u.keV).to_value(x_unit, u.spectral()) for e in (groups.e_min, groups.e_max)]
     low, high = np.minimum(*bounds), np.maximum(*bounds)
     width, energy_width = high - low, groups.e_max - groups.e_min
     photons = y_type.startswith("photon")
     area = _group_area(observation) if photons else None
+    areascal = _group_areascal(observation)
 
     # A group that touches neither side of the one before it follows a gap (bad channels);
     # gratings list their groups in decreasing energy.
@@ -172,8 +190,9 @@ def _display_bins(
     if starts is not None:
         low, high = np.minimum.reduceat(low, starts), np.maximum.reduceat(high, starts)
         width = np.add.reduceat(width, starts)
+        weight = np.add.reduceat(energy_width, starts)
+        areascal = np.add.reduceat(areascal * energy_width, starts) / weight
         if photons:
-            weight = np.add.reduceat(energy_width, starts)
             area = np.add.reduceat(area * energy_width, starts) / weight
 
     order = np.argsort(low, kind="stable")
@@ -181,9 +200,9 @@ def _display_bins(
 
     denominator = np.ones_like(low)
     if y_type != "counts":
-        denominator = denominator * observation.exposure_time
+        denominator = denominator * observation.exposure_time * areascal[order]
     if photons:
         denominator = denominator * area[order]
     if y_type.endswith("_density"):
         denominator = denominator * width
-    return _Bins(len(groups), low, high, denominator, starts, order, x_unit, y_type)
+    return _Bins(len(groups), low, high, denominator, starts, order, x_unit, x_label, y_label)

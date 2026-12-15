@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 from functools import cache
+from typing import ClassVar
 
 import astropy.constants
 import astropy.units as u
 import equinox as eqx
-import interpax
 import jax.numpy as jnp
 import jax.scipy as jsp
 import numpy as np
 
 from astropy.table import Table
+from jax.scipy.interpolate import RegularGridInterpolator
 
-from ..graph.param import Param, param
+from ..graph.param import Param, param, to_param
 from ..util.online_storage import table_manager
 from ._additive import APEC, Diskbb, Diskpbb
 from .abc import AdditiveComponent
+from .operators import C_KMS
 
 # Explicit, because griffe treats an imported name as private unless it is listed
 # here: without this the components implemented under ``_additive`` (APEC, Diskbb,
@@ -23,7 +25,6 @@ from .abc import AdditiveComponent
 __all__ = [
     "APEC",
     "Additiveconstant",
-    "Agauss",
     "Band",
     "Blackbody",
     "Blackbodyrad",
@@ -35,21 +36,12 @@ __all__ = [
     "Lorentz",
     "NSatmos",
     "Powerlaw",
-    "Zagauss",
-    "Zgauss",
 ]
 
 # h * c in keV * Angström, to convert an energy into a wavelength.
 _HC = (astropy.constants.h * astropy.constants.c).to(u.angstrom * u.keV).value
-
-
-def _delta_step(energy, *, line, flux, sigma):
-    """Primitive of a line of width ``sigma <= 0``: a step of ``flux`` at ``line``, which puts
-    the whole flux in the bin ``e_low <= line < e_high``.
-
-    Exactly zero for ``sigma > 0``, so adding it to the line profile changes nothing there.
-    """
-    return jnp.where((sigma <= 0) & (energy > line), flux, 0.0)
+# h in keV / Hz, to convert an energy into a frequency.
+_H = astropy.constants.h.to(u.keV / u.Hz).value
 
 
 class Powerlaw(AdditiveComponent):
@@ -98,32 +90,110 @@ class Additiveconstant(AdditiveComponent):
         return (e_high - e_low) * norm
 
 
-class Lorentz(AdditiveComponent):
-    r"""
-    A Lorentzian line profile. A width $\sigma \leq 0$ gives a delta line, a flux $K$ in the
-    bin $E_\min \leq E_L < E_\max$.
+def _line(energy, *, El=None, lambdal=None, nul=None, sigma=None, velocity=None):
+    """Describe a line in the variable of its profile. Return the energies converted to this
+    variable, the position of the line, its width, and whether this variable grows with the
+    energy."""
+    if lambdal is not None:
+        x, position, grows = _HC / energy, lambdal, False
+    elif nul is not None:
+        x, position, grows = energy / _H, nul, True
+    else:
+        x, position, grows = energy, El, True
+    width = sigma if velocity is None else position * velocity / C_KMS
+    return x, position, width, grows
 
-    $$\mathcal{M}\left( E \right) = K\frac{\frac{\sigma}{2\pi}}{(E-E_L)^2 + \left(\frac{\sigma}{2}\right)^2}$$
 
-    !!! abstract "Parameters"
-        - $E_L$ (`E_l`) $\left[\text{keV}\right]$ : Energy of the line
-        - $\sigma$ (`sigma`) $\left[\text{keV}\right]$ : FWHM of the line
-        - $K$ (`norm`) $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$ : Normalization
+class _Line(AdditiveComponent):
+    """The base class of line profiles.
+
+    A line is a profile around a position, which is an energy `El`, a wavelength `lambdal` or
+    a frequency `nul`. Its width is `sigma`, in the unit of the position, or `velocity`, in
+    km/s. The profile is written in the variable of the position. A line has one position and
+    one width as parameters: the ones that are given, or `El` and `sigma` by default.
     """
 
-    E_l: Param = param(1.0)
-    sigma: Param = param(1e-3)
+    _width: ClassVar[float] = 1e-2  # the default of sigma
+
+    El: Param | None = param(2.0, optional=True)
+    lambdal: Param | None = param(12.0, optional=True)
+    nul: Param | None = param(5e17, optional=True)
+    sigma: Param | None = param(1e-2, optional=True)
+    velocity: Param | None = param(100.0, optional=True)
     norm: Param = param(1.0)
 
-    def integrated_continuum(self, e_low, e_high, *, E_l, sigma, norm):
+    def __init__(
+        self,
+        *,
+        El=None,
+        lambdal=None,
+        nul=None,
+        sigma=None,
+        velocity=None,
+        norm=None,
+        redshift=None,
+        name=None,
+    ):
+        if sum(x is not None for x in (El, lambdal, nul)) > 1:
+            raise TypeError(
+                f"{type(self).__name__} takes one position: an energy El, a wavelength "
+                "lambdal or a frequency nul."
+            )
+        if sigma is not None and velocity is not None:
+            raise TypeError(f"{type(self).__name__} takes one width: sigma or velocity.")
+        # The energy and sigma unless another position, another width, is given.
+        self.El = to_param(El, 2.0) if lambdal is None and nul is None else None
+        self.lambdal, self.nul = lambdal, nul
+        self.sigma = to_param(sigma, self._width) if velocity is None else None
+        self.velocity = velocity
+        self.norm, self.redshift, self.name = norm, redshift, name
+
+
+class Lorentz(_Line):
+    r"""
+    A Lorentzian line profile.
+
+    The profile is written in energy, in wavelength or in frequency: its variable $x$ is the
+    one in which the position $x_L$ of the line is given. The profile is normalised over
+    $x > 0$, so $K$ is the number of photons of the line. A width $\sigma \leq 0$ gives a
+    delta line: the bin such that $E_\min \leq E_L < E_\max$ receives $K$.
+
+    $$\mathcal{M}\left( x \right) \propto \frac{\frac{\sigma}{2\pi}}{(x-x_L)^2 + \left(\frac{\sigma}{2}\right)^2}$$
+
+    !!! abstract "Parameters"
+        * $E_L$ (`El`) $\left[\text{keV}\right]$ : Energy of the line, or
+        * $\lambda_L$ (`lambdal`) $\left[\unicode{x212B}\right]$ : its wavelength, or
+        * $\nu_L$ (`nul`) $\left[\text{Hz}\right]$ : its frequency
+        * $\sigma$ (`sigma`) : FWHM of the line, in the unit of its position, or
+        * $v$ (`velocity`) $\left[\text{km s}^{-1}\right]$ : this width as a velocity,
+          $\sigma = x_L v / c$
+        * $K$ (`norm`) $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$ : Photons of the line
+        * $z$ (`redshift`) $\left[\text{dimensionless}\right]$ : Redshift
+
+    Give one position and one width, for instance `Lorentz(lambdal=12.0, velocity=300.0)`. When
+    no position is given, the position of the line is an energy `El`. When no width is given,
+    the width of the line is a `sigma`.
+    """
+
+    _width = 1e-3
+
+    def integrated_continuum(self, e_low, e_high, *, norm, **line):
+        x_low, position, width, grows = _line(e_low, **line)
+        x_high = _line(e_high, **line)[0]
+        if grows:
+            holds = (x_low <= position) & (position < x_high)
+        else:  # a wavelength: the bounds change sides
+            x_low, x_high = x_high, x_low
+            holds = (x_low < position) & (position <= x_high)
         # A safe width keeps the unused branch, and so the gradients, finite.
-        is_delta = sigma <= 0
-        safe = jnp.where(is_delta, 1.0, sigma)
-        a, b = 2 * (e_high - E_l) / safe, 2 * (e_low - E_l) / safe
+        is_delta = width <= 0
+        safe = jnp.where(is_delta, 1.0, width)
+        a, b = 2 * (x_high - position) / safe, 2 * (x_low - position) / safe
         # arctan(a) - arctan(b), in (0, pi) as a > b: no cancellation in the wings
-        line = norm * jnp.arctan2(2 * (e_high - e_low) / safe, 1 + a * b) / jnp.pi
-        delta = jnp.where((e_low <= E_l) & (E_l < e_high), norm, 0.0)
-        return jnp.where(is_delta, delta, line)
+        share = jnp.arctan2(2 * (x_high - x_low) / safe, 1 + a * b) / jnp.pi
+        # Normalized over x > 0 rather than over the whole real line.
+        share = share / (0.5 + jnp.arctan(2 * position / safe) / jnp.pi)
+        return norm * jnp.where(is_delta, holds, share)
 
 
 class Logparabola(AdditiveComponent):
@@ -132,7 +202,7 @@ class Logparabola(AdditiveComponent):
 
     $$
     \mathcal{M}\left( E \right) = K  \left( \frac{E}{E_{\text{Pivot}}} \right)
-    ^{-(a - b ~ \log (E/E_{\text{Pivot}})) }
+    ^{-(a - b ~ \ln (E/E_{\text{Pivot}})) }
     $$
 
     !!! abstract "Parameters"
@@ -140,6 +210,12 @@ class Logparabola(AdditiveComponent):
         * $b$ (`b`) $\left[\text{dimensionless}\right]$ : Curve parameter of the LogParabola
         * $E_{\text{Pivot}}$ $\left[ \mathrm{keV}\right]$ : Pivot energy fixed at 1 keV
         * $K$ (`norm`) $\left[\frac{\text{photons}}{\text{keV}\text{cm}^2\text{s}}\right]$ : Normalization
+
+    !!! note
+        The logarithm is natural and $b$ comes with a minus sign. The logpar model of XSPEC,
+        $K (E/E_{\text{Pivot}})^{-(\alpha + \beta \log_{10}(E/E_{\text{Pivot}}))}$,
+        corresponds to $\alpha = a$ and $\beta = -b \ln 10$. As a result, a $\beta$ of XSPEC
+        used as $b$ inverts the curvature.
     """
 
     a: Param = param(1.0)
@@ -194,33 +270,43 @@ class Blackbodyrad(AdditiveComponent):
         return norm * 1.0344e-3 * energy**2 * jnp.exp(-x) / -jnp.expm1(-x)
 
 
-class Gauss(AdditiveComponent):
+class Gauss(_Line):
     r"""
-    A Gaussian line profile. The `Zgauss` variant computes a redshifted Gaussian.
-    A width $\sigma \leq 0$ gives a delta line, a flux $K$ in the bin $E_\min \leq E_L < E_\max$.
+    A Gaussian line profile.
 
-    $$\mathcal{M}\left( E \right) = \frac{K}{\sigma \sqrt{2 \pi}}\exp\left(\frac{-(E-E_L)^2}{2\sigma^2}\right)$$
+    The profile is written in energy, in wavelength or in frequency: its variable $x$ is the
+    one in which the position $x_L$ of the line is given. The profile is normalised over
+    $x > 0$, so $K$ is the number of photons of the line. A width $\sigma \leq 0$ gives a
+    delta line: the bin such that $E_\min \leq E_L < E_\max$ receives $K$.
+
+    $$\mathcal{M}\left( x \right) \propto \frac{1}{\sigma \sqrt{2 \pi}}\exp\left(\frac{-(x-x_L)^2}{2\sigma^2}\right)$$
 
     !!! abstract "Parameters"
-        * $E_L$ (`El`) $\left[\text{keV}\right]$ : Energy of the line
-        * $\sigma$ (`sigma`) $\left[\text{keV}\right]$ : Width of the line
-        * $K$ (`norm`) $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$ : Normalization
+        * $E_L$ (`El`) $\left[\text{keV}\right]$ : Energy of the line, or
+        * $\lambda_L$ (`lambdal`) $\left[\unicode{x212B}\right]$ : its wavelength, or
+        * $\nu_L$ (`nul`) $\left[\text{Hz}\right]$ : its frequency
+        * $\sigma$ (`sigma`) : Width of the line, in the unit of its position, or
+        * $v$ (`velocity`) $\left[\text{km s}^{-1}\right]$ : this width as a velocity,
+          $\sigma = x_L v / c$
+        * $K$ (`norm`) $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$ : Photons of the line
+        * $z$ (`redshift`) $\left[\text{dimensionless}\right]$ : Redshift
+
+    Give one position and one width, for instance `Gauss(lambdal=12.0, velocity=300.0)`. When
+    no position is given, the position of the line is an energy `El`. When no width is given,
+    the width of the line is a `sigma`.
     """
 
-    El: Param = param(2.0)
-    sigma: Param = param(1e-2)
-    norm: Param = param(1.0)
-
-    def cumulative_continuum(self, energy, *, El, sigma, norm):
+    def cumulative_continuum(self, energy, *, norm, **line):
+        x, position, width, grows = _line(energy, **line)
         # A safe width keeps the unused branch, and so the gradients, finite.
-        is_delta = sigma <= 0
-        safe = jnp.where(is_delta, 1.0, sigma)
-        cdf = jsp.stats.norm.cdf(energy, loc=El, scale=safe)
-        # Normalized over E > 0 rather than over the whole real line.
-        factor = 2 / (1 - jsp.special.erf(-El / (safe * jnp.sqrt(2))))
-        return jnp.where(is_delta, 0.0, (norm * factor) * cdf) + _delta_step(
-            energy, line=El, flux=norm, sigma=sigma
-        )
+        is_delta = width <= 0
+        safe = jnp.where(is_delta, 1.0, width)
+        # Normalized over x > 0 rather than over the whole real line.
+        below = jsp.special.ndtr((x - position) / safe) / jsp.special.ndtr(position / safe)
+        if grows:
+            return norm * jnp.where(is_delta, x > position, below)
+        # A wavelength falls as the energy grows: minus the photons below it.
+        return -norm * jnp.where(is_delta, x >= position, below)
 
 
 class Cutoffpl(AdditiveComponent):
@@ -244,117 +330,13 @@ class Cutoffpl(AdditiveComponent):
         return norm * energy ** (-alpha) * jnp.exp(-energy / beta)
 
 
-def _wavelength_gauss(energy, *, lambdal, sigma, norm, redshift=0.0):
-    # A safe width keeps the unused branch, and so the gradients, finite.
-    is_delta = sigma <= 0
-    line = (
-        norm
-        * (1 + redshift)
-        * jsp.stats.norm.pdf(
-            (_HC / energy) / (1 + redshift), loc=lambdal, scale=jnp.where(is_delta, 1.0, sigma)
-        )
-    )
-    return jnp.where(is_delta, 0.0, line)
-
-
-def _wavelength_gauss_delta(energy, *, lambdal, sigma, norm, redshift=0.0):
-    line = _HC / (lambdal * (1 + redshift))
-    return _delta_step(energy, line=line, flux=norm * _HC / lambdal**2, sigma=sigma)
-
-
-class Agauss(AdditiveComponent):
-    r"""
-    A simple Gaussian line profile in wavelength space.
-    The `Zagauss` variant computes a redshifted Gaussian.
-    A width $\sigma \leq 0$ gives a delta line, a flux $K hc / \lambda_L^2$ in the bin
-    $E_\min \leq hc / \lambda_L < E_\max$.
-
-    $$\mathcal{M}\left( \lambda \right) =
-    \frac{K}{\sigma \sqrt{2 \pi}} \exp\left(\frac{-(\lambda - \lambda_L)^2}{2 \sigma^2}\right)$$
-
-    !!! abstract "Parameters"
-        * $\lambda_L$ (`lambdal`) $\left[\unicode{x212B}\right]$ : Wavelength of the line in Angström
-        * $\sigma$ (`sigma`) $\left[\unicode{x212B}\right]$ : Width of the line width in Angström
-        * $K$ (`norm`) $\left[\frac{\unicode{x212B}~\text{photons}}{\text{keV}\text{cm}^2\text{s}}\right]$: Normalization
-    """
-
-    lambdal: Param = param(12.0)
-    sigma: Param = param(1e-2)
-    norm: Param = param(1.0)
-
-    def continuum(self, energy, *, lambdal, sigma, norm):
-        return _wavelength_gauss(energy, lambdal=lambdal, sigma=sigma, norm=norm)
-
-    def cumulative_continuum(self, energy, *, lambdal, sigma, norm):
-        return _wavelength_gauss_delta(energy, lambdal=lambdal, sigma=sigma, norm=norm)
-
-
-class Zagauss(AdditiveComponent):
-    r"""
-    A redshifted Gaussian line profile in wavelength space. A width $\sigma \leq 0$ gives a
-    delta line, a flux $K hc / \lambda_L^2$ in the bin $E_\min \leq hc / (\lambda_L (1+z)) < E_\max$.
-
-    $$\mathcal{M}\left( \lambda \right) =
-    \frac{K (1+z)}{\sigma \sqrt{2 \pi}} \exp\left(\frac{-(\lambda/(1+z) - \lambda_L)^2}{2 \sigma^2}\right)$$
-
-    !!! abstract "Parameters"
-        * $\lambda_L$ (`lambdal`) $\left[\unicode{x212B}\right]$  : Wavelength of the line in Angström
-        * $\sigma$ (`sigma`) $\left[\unicode{x212B}\right]$  : Width of the line width in Angström
-        * $z$ (`redshift`) $\left[\text{dimensionless}\right]$ : Redshift
-        * $K$ (`norm`) $\left[\frac{\unicode{x212B}~\text{photons}}{\text{keV}\text{cm}^2\text{s}}\right]$ : Normalization
-    """
-
-    lambdal: Param = param(12.0)
-    sigma: Param = param(1e-2)
-    redshift: Param = param(0.0)
-    norm: Param = param(1.0)
-
-    def continuum(self, energy, *, lambdal, sigma, redshift, norm):
-        return _wavelength_gauss(energy, lambdal=lambdal, sigma=sigma, norm=norm, redshift=redshift)
-
-    def cumulative_continuum(self, energy, *, lambdal, sigma, redshift, norm):
-        return _wavelength_gauss_delta(
-            energy, lambdal=lambdal, sigma=sigma, norm=norm, redshift=redshift
-        )
-
-
-class Zgauss(AdditiveComponent):
-    r"""
-    A redshifted Gaussian line profile. A width $\sigma \leq 0$ gives a delta line, a flux
-    $K / (1+z)^2$ in the bin $E_\min \leq E_L / (1+z) < E_\max$.
-
-    $$\mathcal{M}\left( E \right) =
-    \frac{K}{(1+z) \sigma \sqrt{2 \pi}}\exp\left(\frac{-(E(1+z)-E_L)^2}{2\sigma^2}\right)$$
-
-    !!! abstract "Parameters"
-        * $E_L$ (`El`) $\left[\text{keV}\right]$ : Energy of the line
-        * $\sigma$ (`sigma`) $\left[\text{keV}\right]$ : Width of the line
-        * $K$ (`norm`) $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$ : Normalization
-        * $z$ (`redshift`) $\left[\text{dimensionless}\right]$ : Redshift
-    """
-
-    El: Param = param(2.0)
-    sigma: Param = param(1e-2)
-    redshift: Param = param(0.0)
-    norm: Param = param(1.0)
-
-    def cumulative_continuum(self, energy, *, El, sigma, redshift, norm):
-        # A safe width keeps the unused branch, and so the gradients, finite.
-        is_delta = sigma <= 0
-        flux = norm / (1 + redshift) ** 2
-        cdf = jsp.stats.norm.cdf(
-            energy * (1 + redshift), loc=El, scale=jnp.where(is_delta, 1.0, sigma)
-        )
-        return jnp.where(is_delta, 0.0, flux * cdf) + _delta_step(
-            energy, line=El / (1 + redshift), flux=flux, sigma=sigma
-        )
-
-
 @cache
 def _load_nsatmos() -> tuple[np.ndarray, ...]:
-    """The NSATMOS table: log10 T (K), log10 g (cm/s^2), MUCRIT and energy axes, and the flux.
+    """Load the NSATMOS table.
 
-    Cached, so that every instance shares the same arrays and an evaluation receives them once.
+    The function returns the log10 T (K), log10 g (cm/s^2), MUCRIT and energy axes, and the
+    flux. The table is cached, so every instance shares the same arrays and an evaluation
+    receives these arrays once.
     """
     path = table_manager.fetch("nsatmosdata.fits")
     axes = Table.read(path, 1)
@@ -393,7 +375,18 @@ class NSatmos(AdditiveComponent):
     _tab_energy: np.ndarray = eqx.field(repr=False)
     _tab_flux: np.ndarray = eqx.field(repr=False)
 
-    def __init__(self, *, Tinf=None, mass=None, radius=None, distance=None, norm=None, name=None):
+    def __init__(
+        self,
+        *,
+        Tinf=None,
+        mass=None,
+        radius=None,
+        distance=None,
+        norm=None,
+        redshift=None,
+        name=None,
+    ):
+        self.redshift = redshift
         self.Tinf = Tinf
         self.mass = mass
         self.radius = radius
@@ -421,17 +414,11 @@ class NSatmos(AdditiveComponent):
         cmu = jnp.where(r < 1.5, jnp.sqrt(1.0 - 6.75 / r**2 + 6.75 / r**3), 0.0)
 
         # log10 of the flux at the surface, at 10^6 K, interpolated in log T and log g as
-        # XSPEC does
-        flux = interpax.interp3d(
-            Tinf,
-            gravity_log,
-            cmu,
-            self._tab_temperature,
-            self._tab_gravity,
-            self._tab_mucrit,
-            self._tab_flux,
-            method="linear",
-        )
+        # XSPEC does, and extrapolated linearly beyond the table (a NaN would stop a fit)
+        table = (self._tab_temperature, self._tab_gravity, self._tab_mucrit)
+        flux = RegularGridInterpolator(table, self._tab_flux, fill_value=None)(
+            jnp.stack([Tinf, gravity_log, cmu])[None]
+        )[0]
         # Back to the temperature, redshifted, then in photons/keV at the observer: times the
         # area of the star over the distance squared (1 kpc = 3.09e21 cm), over 1.602e-9 E
         E = self._tab_energy * 10.0 ** (Tinf - 6.0) / zred1

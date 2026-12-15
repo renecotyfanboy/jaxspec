@@ -1,15 +1,18 @@
 """What notebooks show: treescope renderings with their figures, and drawings of graphs."""
 
+import collections
 import json
+import re
 
 import equinox as eqx
+import matplotlib.pyplot as plt
 import numpy as np
 import numpyro.distributions as dist
 import scipy.sparse
 import treescope
 
-from jaxspec.forward import RMF, Channels, EnergyGrid, Model, Observation
-from jaxspec.graph import DiagonalNode, Param, Parametrised, _display
+from jaxspec.forward import ARF, RMF, Model, Observation
+from jaxspec.graph import Channels, DiagonalNode, EnergyGrid, Param, Parametrised, _display
 from jaxspec.model.additive import Blackbodyrad, Powerlaw
 from jaxspec.model.multiplicative import Tbabs
 
@@ -69,6 +72,7 @@ def test_counts_and_response_come_with_figures(observations):
     text = treescope.render_to_text(rmf)
     assert "sparse=<csr_array float32(4096, 2067) nnz:" in text
     assert "# log10 of the matrix" in text and text.count(FIGURE) == 1
+    assert "matrix=" not in text  # no dense copy to show
     text = treescope.render_to_text(arf)
     assert "factor=<np.ndarray float64(2067,)" in text and text.count(FIGURE) == 1
     assert treescope.render_to_text(obs).count(FIGURE) == 1
@@ -77,6 +81,19 @@ def test_counts_and_response_come_with_figures(observations):
     assert FIGURE not in treescope.render_to_text(Observation.mock(obs.response, 1e3))
     for value in (obs, obs.response):
         treescope.render_to_html(value)
+
+
+def test_the_areas_of_a_lot_are_shown_together(observations):
+    one = observations[0].response.arf
+    arf = ARF(one.grid, np.linspace(1.0, 0.5, 3)[:, None] * one.area)  # an area per observation
+    text = treescope.render_to_text(arf)
+    figure = plt.figure()
+    arf.plot()
+
+    assert "factor=<np.ndarray float64(3, 2067)" in text and text.count(FIGURE) == 1
+    assert "# effective area, mean of 3 [cm²]" in text
+    assert len(figure.axes[0].patches) == 3
+    plt.close(figure)
 
 
 def test_a_failing_figure_does_not_hide_the_node(observations, monkeypatch):
@@ -139,19 +156,76 @@ def test_values_that_are_not_positive_lie_on_a_row_of_their_own():
     assert json.dumps("≤ 0 counts") in html  # the label of the bottom row, as embedded
 
 
-def test_mermaid_draws_a_link_per_contribution(observations):
+def test_mermaid_draws_a_link_per_source_on_each_edge(observations):
     pn, mos1 = observations[:2]
     src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
     model = Model().add(pn, src).add(mos1, src)
     mermaid = model.to_mermaid(parameters=False)
     parameters = set(model.parameters)
+    shown = [n for n in model.graph if n.name not in parameters]
 
-    assert mermaid.startswith('%%{init: {"flowchart": {"curve": "linear"}}}%%\nflowchart LR')
-    assert all(f'"{n.name}' in mermaid for n in model.graph if n.name not in parameters)
-    links = [line for line in mermaid.splitlines() if "-->" in line]
-    paths = [e for e in model.graph.edges(keys=True) if e[0].name not in parameters]
-    assert len(links) == len(paths)  # one link per contribution on each edge
-    assert "subgraph frame1" in mermaid  # one frame per camera
+    header = mermaid[: mermaid.index("flowchart LR")]  # the ELK layout, labels unwrapped
+    assert "  layout: elk\n" in header and "    wrappingWidth: 400\n" in header
+    assert "    defaultRenderer: elk\n" in header  # what JupyterLab looks for to load ELK
+    links = [line for line in mermaid.splitlines() if " --- " in line]
+    edges = {(u, v) for u, v in model.graph.edges() if u.name not in parameters}
+    assert len(links) == len(edges)  # one source: one link on each edge
+    # The nodes of the model in its frame, under their own name; the outputs apart.
+    assert mermaid.count("subgraph") == 1 and 'subgraph frame0 ["src"]' in mermaid
+    assert '("tbabs_1<br/>' in mermaid and "src.tbabs_1" not in mermaid
+    # Two lines and one shape for every node, so one height: ELK keeps the links straight.
+    nodes = [line for line in mermaid.splitlines() if re.match(r"\s+n\d+\(", line)]
+    assert len(nodes) == len(shown) and all(line.endswith('</small>")') for line in nodes)
+    assert all(f'"{n.name}' in mermaid for n in shown if n.frame is None)
+    drawn_apart = mermaid.splitlines()[-1].split()  # class <the two cameras> output
+    assert drawn_apart[0] == "class" and drawn_apart[2] == "output"
+    assert len(drawn_apart[1].split(",")) == 2
+
+
+def test_the_contributions_of_a_source_share_its_line(observations):
+    pn, mos1 = observations[:2]
+    src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
+    model = Model().add(pn, src).add(mos1, src).add(pn, Powerlaw().named("other"))
+    mermaid = model.to_mermaid(parameters=False)
+
+    names = dict(re.findall(r'(n\d+)\("([^<"]+)<br/>', mermaid))
+    colours = re.findall(r"linkStyle \d+ stroke:(#\w+)", mermaid)
+    lines = collections.defaultdict(list)  # {(from, to): [the colour of each link]}
+    for (u, v), colour in zip(re.findall(r"(n\d+) --- (n\d+)", mermaid), colours):
+        lines[names[u], names[v]].append(colour)
+    # The two components of src meet in tbabs_1 and go on as one line, which splits towards
+    # each camera; the line of other, in a colour of its own, goes beside it into PN.
+    (blue,) = lines["tbabs_1", "PN_arf"]
+    assert [lines[u, v] for u, v in lines if v == "tbabs_1"] == [[blue], [blue]]
+    assert lines["tbabs_1", "MOS1_arf"] == lines["MOS1_grouping", "MOS1"] == [blue]
+    (orange,) = set(lines["PN_grouping", "PN"]) - {blue}
+    assert sorted(lines["PN_grouping", "PN"]) == sorted([blue, orange])
+
+
+def test_a_lot_is_drawn_as_a_stack_of_its_shape(observations):
+    pn = observations[0]
+    model = Model()
+    model.add(model.lot([pn, pn, pn], name="trio"), Powerlaw().named("src"))
+    mermaid = model.to_mermaid(parameters=False)
+
+    stack = r'n\d+@\{ shape: st-rect, label: "trio<br/><small>3 × \d+ groups</small>" \}'
+    assert re.search(stack, mermaid)
+    assert '("PN<br/>' not in mermaid  # the lot, not its observations
+
+
+def test_the_sources_of_the_models_and_the_outputs_have_their_columns(observations):
+    pn, mos1 = observations[:2]
+    src = (Tbabs() * (Powerlaw() + Blackbodyrad())).named("src")
+    model = Model().add(pn, src).add(mos1, src)
+    mermaid = model.to_mermaid(parameters=False)
+
+    # Hidden links pull the two sources, of one line each, into the first column, and the
+    # two cameras, of one line each, into the last: one link more than their lines.
+    assert mermaid.count("first ~~~ n") == mermaid.count(" ~~~ last") == 2 * 2
+    links = sum(" --- " in line for line in mermaid.splitlines())
+    hidden = ",".join(str(k) for k in range(links, links + 8))  # numbered after the lines
+    assert f"linkStyle {hidden} display:none" in mermaid
+    assert "class first,last scaffold" in mermaid
 
 
 def test_a_model_draws_its_graph_in_notebooks(observations):

@@ -29,7 +29,6 @@ from jaxspec.model._additive.apec import ELEMENT_SYMBOLS, VAPEC_SYMBOLS
 from jaxspec.model._additive.disk import DEFAULT_FLUX_BAND
 from jaxspec.model.additive import (
     APEC,
-    Agauss,
     Band,
     Blackbody,
     Blackbodyrad,
@@ -41,10 +40,9 @@ from jaxspec.model.additive import (
     Lorentz,
     NSatmos,
     Powerlaw,
-    Zagauss,
-    Zgauss,
 )
 from jaxspec.model.multiplicative import (
+    Edge,
     Expfac,
     Gabs,
     Highecut,
@@ -52,8 +50,6 @@ from jaxspec.model.multiplicative import (
     Tbabs,
     Tbpcf,
     Wabs,
-    Zedge,
-    zTbabs,
 )
 
 DEFAULT_MEDIAN_TOL = 1e-4
@@ -275,10 +271,10 @@ def jaxspec_band_flux(
     photon = float(
         np.sum(model.photon_flux(grid[:-1], grid[1:], params=params, n_points=case.n_points))
     )
-    energy = (
-        float(np.sum(model.energy_flux(grid[:-1], grid[1:], params=params, n_points=case.n_points)))
-        * KEV_TO_ERG
+    flux = model.named("m").integrated_flux(
+        band[0], band[1], params=params, energy=True, n_points=case.n_points, n_grid=n_grid
     )
+    energy = float(flux) * KEV_TO_ERG
     return photon, energy
 
 
@@ -401,7 +397,7 @@ ADDITIVE_CASES = [
         xspec_expression="lorentz",
         jaxspec_factory=Lorentz,
         param_map={
-            "lorentz.LineE": "lorentz_1.E_l",
+            "lorentz.LineE": "lorentz_1.El",
             "lorentz.Width": "lorentz_1.sigma",
             "lorentz.norm": "lorentz_1.norm",
         },
@@ -437,12 +433,12 @@ ADDITIVE_CASES = [
     XspecComparison(
         name="zgauss",
         xspec_expression="zgauss",
-        jaxspec_factory=Zgauss,
+        jaxspec_factory=lambda: Gauss(redshift=0.0),
         param_map={
-            "zgauss.LineE": "zgauss_1.El",
-            "zgauss.Sigma": "zgauss_1.sigma",
-            "zgauss.Redshift": "zgauss_1.redshift",
-            "zgauss.norm": "zgauss_1.norm",
+            "zgauss.LineE": "gauss_1.El",
+            "zgauss.Sigma": "gauss_1.sigma",
+            "zgauss.Redshift": "gauss_1.redshift",
+            "zgauss.norm": "gauss_1.norm",
         },
         param_sets=(
             {"zgauss.LineE": 6.4, "zgauss.Sigma": 0.2, "zgauss.Redshift": 0.1, "zgauss.norm": 1.0},
@@ -458,11 +454,11 @@ ADDITIVE_CASES = [
     XspecComparison(
         name="agauss",
         xspec_expression="agauss",
-        jaxspec_factory=Agauss,
+        jaxspec_factory=lambda: Gauss(lambdal=1.0),
         param_map={
-            "agauss.LineE": "agauss_1.lambdal",
-            "agauss.Sigma": "agauss_1.sigma",
-            "agauss.norm": "agauss_1.norm",
+            "agauss.LineE": "gauss_1.lambdal",
+            "agauss.Sigma": "gauss_1.sigma",
+            "agauss.norm": "gauss_1.norm",
         },
         param_sets=(
             {"agauss.LineE": 12.0, "agauss.Sigma": 0.1, "agauss.norm": 1.0},
@@ -473,12 +469,12 @@ ADDITIVE_CASES = [
     XspecComparison(
         name="zagauss",
         xspec_expression="zagauss",
-        jaxspec_factory=Zagauss,
+        jaxspec_factory=lambda: Gauss(lambdal=1.0, redshift=0.0),
         param_map={
-            "zagauss.LineE": "zagauss_1.lambdal",
-            "zagauss.Sigma": "zagauss_1.sigma",
-            "zagauss.Redshift": "zagauss_1.redshift",
-            "zagauss.norm": "zagauss_1.norm",
+            "zagauss.LineE": "gauss_1.lambdal",
+            "zagauss.Sigma": "gauss_1.sigma",
+            "zagauss.Redshift": "gauss_1.redshift",
+            "zagauss.norm": "gauss_1.norm",
         },
         param_sets=(
             {
@@ -627,8 +623,8 @@ MULTIPLICATIVE_CASES = [
     XspecComparison(
         name="ztbabs",
         xspec_expression="zTBabs*powerlaw",
-        jaxspec_factory=lambda: zTbabs() * Powerlaw(),
-        param_map={"zTBabs.nH": "ztbabs_1.nh", "zTBabs.Redshift": "ztbabs_1.z", **_PL_MAP},
+        jaxspec_factory=lambda: Tbabs(redshift=0.0) * Powerlaw(),
+        param_map={"zTBabs.nH": "tbabs_1.nh", "zTBabs.Redshift": "tbabs_1.redshift", **_PL_MAP},
         param_sets=_flat_powerlaw(
             (
                 {"zTBabs.nH": 1.0, "zTBabs.Redshift": 0.0},
@@ -642,11 +638,11 @@ MULTIPLICATIVE_CASES = [
         p99_tol=1e-1,
         total_tol=1e-3,
         mask_rel=1e-3,
-        notes="physics difference, not a bug: jaxspec zTbabs redshifts the full TBabs "
+        notes="physics difference, not a bug: jaxspec Tbabs(redshift=) redshifts the full TBabs "
         "cross sections while XSPEC's zTBabs assumes 20% molecular hydrogen and no "
         "grains — XSPEC's own zTBabs(z=0) differs from its TBabs by the same amount "
         "(measured live: median 2.6e-4, p99 6.6e-2, worst 11% at the 0.7 keV edges); "
-        "jaxspec zTbabs(z=0) == Tbabs exactly (unit-tested in test_models.py).",
+        "jaxspec Tbabs(redshift=0) == Tbabs exactly.",
     ),
     XspecComparison(
         name="phabs",
@@ -727,11 +723,11 @@ MULTIPLICATIVE_CASES = [
     XspecComparison(
         name="zedge",
         xspec_expression="zedge*powerlaw",
-        jaxspec_factory=lambda: Zedge() * Powerlaw(),
+        jaxspec_factory=lambda: Edge(redshift=0.0) * Powerlaw(),
         param_map={
-            "zedge.edgeE": "zedge_1.Ec",
-            "zedge.MaxTau": "zedge_1.D",
-            "zedge.Redshift": "zedge_1.z",
+            "zedge.edgeE": "edge_1.Ec",
+            "zedge.MaxTau": "edge_1.D",
+            "zedge.Redshift": "edge_1.redshift",
             **_PL_MAP,
         },
         # the z=0.3 set specifically probes the rest-frame threshold

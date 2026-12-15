@@ -1,5 +1,5 @@
-"""The nodes of a graph, and the ones every graph uses: inputs, values, factors, matrices,
-reprojections and outputs."""
+"""The base class of the nodes of a graph, and the generic nodes that every graph uses:
+parameters, values, factors, matrices, reprojections and outputs."""
 
 from __future__ import annotations
 
@@ -21,26 +21,25 @@ from .space import Channels, EnergyGrid
 class Node(Parametrised):
     """A node of a graph.
 
-    `apply` receives one value per contribution going through the node, `{label: value}`,
-    and the space each is on, `{label: space}`. It returns a dict of the same labels: by
-    default it applies `f` to each value, like a `jax.tree.map` over the dict. The values
-    of the parameters plugged into the node come as keyword arguments, by the name of the
-    argument they feed.
+    `apply` receives a dictionary ``{label: value}``, with one value for each contribution
+    that goes through the node, the space of each value as ``{label: space}``, and the
+    parameters of the node as keyword arguments. It returns a dictionary with the same
+    labels. By default, the values are unchanged.
 
-    `space` is what the node imposes on what it receives: an energy grid, detector
-    channels or groups. It is None for a node that works on any grid (a component, a
-    factor), which then takes the space of the node after it. `needs` gives the space the
-    node takes its input on when what it gives is needed on a space, and `output` the
-    space of what it gives. A `source` starts contributions: nothing flows into it.
+    `space` is the space on which the node takes its input: an energy grid, channels or
+    groups. When `space` is None, the node works on any space, and takes its input on the
+    space of the node after it. A `source` node starts contributions: no contribution flows
+    into it.
 
-    For the fusion of fixed linear nodes, `operator` is the node as a fixed linear map on
-    the host, when it is one; `scalar` tells whether it multiplies by a single number,
-    which commutes with everything; `key` identifies what it computes. A `linear` node
-    gives the sum of two values for their sum: contributions going through the same
-    linear nodes to the same output are summed before them (see `evaluate`).
+    The other attributes are used by `fuse` and `evaluate`:
 
-    The arrays a node holds (matrices, tables) are its array leaves: compiled code
-    receives them as arguments (see `jaxspec.graph.walk.arrays`).
+    - `linear`: the contributions can be summed before the node.
+    - `scalar`: the node multiplies its input by a single number.
+    - `operator`: the node as a fixed linear map.
+    - `key`: identifies what the node computes.
+
+    The arrays held by a node are passed to compiled code as arguments (see
+    `jaxspec.graph.walk.arrays`).
     """
 
     space: Any = eqx.field(static=True, default=None, kw_only=True)
@@ -51,16 +50,14 @@ class Node(Parametrised):
     #: Whether compiled code receives the arrays of the node: an output does nothing with
     #: its own (an observation holds its counts and the nodes of its path).
     traced: ClassVar[bool] = True
-    #: Whether the drawings frame the node with what it feeds: the parameters and the
-    #: nodes of a spectral model stay outside.
-    framed: ClassVar[bool] = True
-    #: How the node is drawn: its graphviz shape and fill, and its mermaid brackets.
-    style: ClassVar[tuple[str, str]] = ("box", "#eef0f3")
-    brackets: ClassVar[tuple[str, str]] = ("(", ")")
+
+    @property
+    def frame(self) -> str | None:
+        """The frame in which the drawings put the node (its spectral model), or None."""
+        return None
 
     def needs(self, space):
-        """The space of the input, when the output is needed on `space`: the node's own
-        space, or `space` for a node that works on any grid."""
+        """The space on which the node needs its input, to give its output on `space`."""
         return space if self.space is None else self.space
 
     def output(self, space):
@@ -68,31 +65,26 @@ class Node(Parametrised):
         return space
 
     def operator(self):
-        """The node as a linear map on the host, a vector (a diagonal) or a scipy matrix,
-        or None when it is not a fixed linear map."""
+        """The node as a fixed linear map: a vector (the diagonal of a matrix) or a scipy
+        matrix. It is None when the node is not a fixed linear map, for instance when a
+        parameter feeds it."""
         return None
 
     def key(self):
-        """Two nodes of the same key compute the same thing: the node itself by default."""
+        """Two nodes with the same key compute the same thing. By default, the key is the node
+        itself."""
         return self
 
-    def f(self, x, **params):
-        return x
-
-    def apply(self, values: dict, spaces: dict, **params) -> dict:
-        return {label: self.f(x, **params) for label, x in values.items()}
+    def apply(self, flows: dict, spaces: dict, **params) -> dict:
+        return dict(flows)
 
 
 class ParamNode(Node):
-    """An input of the graph: a parameter, named ``<node>.<argument>`` after the first node
-    it feeds, and plugged into every node it feeds by the name of the argument. Its value
-    is given to `evaluate` by this name, or is the value of its `Param`."""
+    """A parameter in the graph. It is named ``<node>.<argument>``, after the first node that
+    it feeds. `evaluate` looks for its value under this name, and uses the value of its
+    `Param` when no value is given."""
 
     param: Param = eqx.field(static=True)
-
-    framed = False
-    style = ("ellipse", "#f4f4f4")
-    brackets = ("([", "])")
 
     def __init__(self, name: str, param: Param):
         self.name, self.param, self.space = name, param, None
@@ -102,13 +94,12 @@ class ParamNode(Node):
 
 
 class Values(Node):
-    """A source of values on its space: what it gives is its parameter, fixed (an array) or
-    free (a Param with a prior), e.g. counts per group of an observation."""
+    """A source that returns the value of its parameter unchanged, on its own space. It is
+    used for instance for the counts per group of a background, which can be fixed or free."""
 
     values: Param = param(None)
 
     source = True
-    style = ("box", "#fbe5d6")
 
     def __init__(self, name: str, values: Any, space: Any):
         self.name, self.space, self.values = name, space, values
@@ -128,14 +119,18 @@ class Values(Node):
 
 
 class DiagonalNode(Node):
-    """Multiplies what goes through it: an effective area, an exposure, a ratio. An array
-    factor is given on `space`; a single number works on any space. The factor is fixed,
-    or a `Param`, whose value comes from the parameter node plugged into `factor`."""
+    """A node that multiplies each contribution by `factor`: an effective area, an exposure
+    or a ratio.
+
+    The factor is a fixed value or a `Param`. An array is defined on `space`, and a number
+    works on any space. In a lot, the leading axes of the factor give one factor per
+    element: a vector for each element (an effective area), a number for each element when
+    the last axis has length 1 (an exposure), or a `Param` with `dims`.
+    """
 
     factor: Any
 
     linear = True
-    style = ("box", "#e2f0d9")
 
     def __init__(self, name: str, factor: Any = 1.0, space: Any = None):
         self.name, self.space = name, space
@@ -143,40 +138,71 @@ class DiagonalNode(Node):
 
     @property
     def scalar(self) -> bool:
-        shape = self.factor.shape if isinstance(self.factor, Param) else np.shape(self.factor)
-        return shape == ()
+        # One number per spectrum: it commutes with the nodes acting on the spectral axis.
+        if isinstance(self.factor, Param):
+            return self.factor.shape[len(self.factor.dims) :] == ()
+        return np.shape(self.factor)[-1:] in ((), (1,))
 
     def operator(self):
-        return None if isinstance(self.factor, Param) else self.factor
+        # A factor with leading axes, one per element of a lot, is no matrix of a product.
+        if isinstance(self.factor, Param) or np.ndim(self.factor) > 1:
+            return None
+        return self.factor
 
-    def f(self, x, factor=None):
-        return (self.factor if factor is None else factor) * x
+    def apply(self, flows: dict, spaces: dict, factor=None) -> dict:
+        if factor is None:
+            factor = self.factor
+        elif isinstance(self.factor, Param) and jnp.ndim(factor) == len(self.factor.dims) > 0:
+            factor = factor[..., None]  # a number per element multiplies its spectrum
+        return {label: factor * x for label, x in flows.items()}
 
 
 class MatrixNode(Node):
-    """A fixed matrix from `space` to `output_space`, dense or scipy sparse: a
-    redistribution (energy grid to channels), a grouping (channels to groups), or their
-    product formed by `fuse`. The contributions going through it are stacked and
-    multiplied at once."""
+    """A node that applies a fixed matrix, from `space` to `output_space`: a redistribution
+    matrix, a grouping matrix, or a product built by `fuse`. The node multiplies all the
+    contributions that go through it in a single product.
 
-    matrix: np.ndarray  # dense, for the evaluation
+    The evaluation uses a dense copy of the matrix. With ``dense=False``, this copy is not
+    made. This option is meant for a matrix that `fuse` will fold into a product anyway,
+    such as an RMF or a grouping: the dense copy of a calorimeter matrix takes tens of GB.
+    """
+
+    matrix: np.ndarray | None  # dense, for the evaluation
     output_space: Any = eqx.field(static=True)
     sparse: Any = eqx.field(static=True)  # the same matrix on the host, for the fusion
     content: tuple = eqx.field(static=True)
 
     linear = True
-    style = ("box", "#e6e1f5")
 
-    def __init__(self, name: str, matrix: Any, space: Any = None, output_space: Any = None):
+    def __init__(
+        self,
+        name: str,
+        matrix: Any,
+        space: Any = None,
+        output_space: Any = None,
+        *,
+        dense: bool = True,
+    ):
         self.name, self.space, self.output_space = name, space, output_space
         sparse = scipy.sparse.csr_array(matrix)
         sparse.sum_duplicates()
         sparse.eliminate_zeros()
-        self.sparse, self.matrix = sparse, sparse.toarray()
+        # shortcut: the precision is read here (the dense copy, the key); read it at evaluation
+        # if x64 may come after loading
+        dtype = jax.dtypes.canonicalize_dtype(np.float64)
+        # The dense copy at the precision JAX computes with: in single precision, half the
+        # memory of a double one, which the evaluated graph would keep.
+        self.sparse, self.matrix = sparse, sparse.astype(dtype).toarray() if dense else None
         # Matrices of the same content compute the same thing: observations grouped alike
-        # share their grouping.
-        data = b"".join(part.tobytes() for part in (sparse.indptr, sparse.indices, sparse.data))
-        self.content = (sparse.shape, hashlib.sha1(data).hexdigest())
+        # share their grouping. The content is what JAX computes with: the values at its
+        # precision, the indices whatever their dtype (scipy keeps int64 indices given as
+        # such, and takes int32 ones from a dense matrix).
+        values = sparse.data.astype(dtype)
+        parts = (sparse.indptr.astype(np.int64), sparse.indices.astype(np.int64), values)
+        self.content = (
+            sparse.shape,
+            hashlib.sha1(b"".join(p.tobytes() for p in parts)).hexdigest(),
+        )
 
     def output(self, space):
         return self.output_space
@@ -187,24 +213,39 @@ class MatrixNode(Node):
     def key(self):
         return self.content
 
-    def f(self, x, **params):
-        return self.matrix @ x
-
-    def apply(self, values: dict, spaces: dict, **params) -> dict:
-        # {label: self.f(x)}, with every contribution in a single product. The matrix stays
-        # on the left: with its transpose, XLA copies it at every call.
-        if not values:
-            return {}
-        stacked = jnp.stack(list(values.values()))  # (contributions, ..., n_in)
-        product = jnp.tensordot(self.matrix, stacked, axes=([1], [-1]))
-        return dict(zip(values, jnp.unstack(jnp.moveaxis(product, 0, -1))))
+    def apply(self, flows: dict, spaces: dict, **params) -> dict:
+        # {label: self.matrix @ x} in a single product, so the matrix is read once: the rows of
+        # every contribution (a spectrum alone, or those of a lot, whatever its leading axes)
+        # are joined, multiplied, then split back to their shapes.
+        #
+        # On CPU the side of the matrix sets the speed, and XLA chooses it, not this code: it
+        # folds the transposes below into the product wherever they touch it.
+        # - One spectrum: a matrix-vector product.
+        # - Several contributions: `split` stands between the product and the transposes, so
+        #   the matrix stays on the left (matrix @ rows.T), ~2.5x faster than rows @ matrix.T
+        #   for a few rows. Do not transpose the product before the split: XLA would fold it
+        #   and put the matrix on the right.
+        # - One lot alone: nothing to split, the transposes fold, the product is
+        #   rows @ matrix.T: the faster side beyond ~32 rows, slower for a lot of a few.
+        # A lot joined with other contributions keeps the matrix on the left (~1.5x slower
+        # than the right for 100 rows). Neither side copies the matrix: the optimised HLO
+        # (jax 0.9, CPU) of these four cases (one spectrum, three spectra, a lot of 10 or
+        # 100 rows, a lot of 10 with a spectrum) holds one dot on the matrix parameter, with
+        # contracting dims instead of a transpose; only the small product is transposed.
+        rows = [jnp.reshape(x, (-1, jnp.shape(x)[-1])) for x in flows.values()]
+        product = jnp.tensordot(self.matrix, jnp.concatenate(rows), axes=([1], [-1]))
+        parts = jnp.split(product, np.cumsum([len(r) for r in rows])[:-1], axis=1)
+        return {
+            label: part.T.reshape(jnp.shape(x)[:-1] + (len(part),))
+            for (label, x), part in zip(flows.items(), parts)
+        }
 
 
 class Reprojection(Node):
-    """A flux moved from the bins of `space` onto those of `target`: each source bin gives
-    each target bin the fraction of it inside. A fixed linear map, kept as its non-zero
-    entries, the bins that overlap: a grid in ln E has tens of thousands of bins.
-    `resolve` places it where a node needs another grid than the one it receives."""
+    """A node that moves a binned flux from the bins of `space` onto the bins of `target`.
+    Each bin of `target` receives a share of the flux of every bin of `space` that it
+    overlaps: the fraction of this source bin that lies inside the target bin. `resolve`
+    adds this node between two nodes that work on different grids."""
 
     target: EnergyGrid = eqx.field(static=True)
     rows: np.ndarray
@@ -212,7 +253,6 @@ class Reprojection(Node):
     shares: np.ndarray
 
     linear = True
-    style = ("box", "#f6e3ef")
 
     def __init__(self, space: EnergyGrid, target: EnergyGrid, name: str = "reprojection"):
         self.name, self.space, self.target = name, space, target
@@ -237,18 +277,25 @@ class Reprojection(Node):
     def key(self):
         return Reprojection, self.space, self.target
 
-    def f(self, x, **params):
-        moved = self.shares * x[self.columns]
-        return jax.ops.segment_sum(moved, self.rows, num_segments=len(self.target))
+    def apply(self, flows: dict, spaces: dict, **params) -> dict:
+        def moved(x):  # on the last axis: the leading ones, those of a lot, are kept
+            shared = jnp.moveaxis(self.shares * x[..., self.columns], -1, 0)
+            summed = jax.ops.segment_sum(shared, self.rows, num_segments=len(self.target))
+            return jnp.moveaxis(summed, 0, -1)
+
+        return {label: moved(x) for label, x in flows.items()}
 
 
 class DataNode(Node):
-    """An output of the graph, on its space: `evaluate` returns what reaches it."""
+    """An output of the graph, defined on its space. `evaluate` returns the values that reach
+    this node."""
 
     traced = False
     linear = True
-    style = ("cylinder", "#fff2c2")
-    brackets = ("[(", ")]")
+    #: The leading axes of what reaches it, and their names: none for one observation,
+    #: those of the lot for a lot.
+    shape: ClassVar[tuple] = ()
+    dims: ClassVar[tuple] = ()
 
     def __init__(self, name: str, space: Any):
         self.name, self.space = name, space

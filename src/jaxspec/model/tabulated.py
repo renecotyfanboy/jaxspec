@@ -49,13 +49,13 @@ class _OGIPTable:
 def _sanitize_parameter_name(raw: str, taken: set[str]) -> str:
     """Turn a FITS parameter name into a usable parameter-name segment.
 
-    Parameter names are dotted paths, matched as glob patterns and given as keyword
-    arguments, so every run of characters other than letters, digits and ``_`` becomes
-    ``_`` (underscores trimmed at both ends), a leading digit gets a ``p`` prefix and a
-    Python keyword a trailing ``_``.
-    Collisions (with reserved names such as ``norm``/``z``/``escale``, the constructor
-    and hook arguments such as ``path``/``energy``, or between sanitized names) get a
-    numeric suffix.
+    Parameter names are dotted paths. They are matched as glob patterns and given as keyword
+    arguments. Every run of characters other than letters, digits and ``_`` therefore becomes
+    ``_``, and the underscores at both ends are removed. A name that starts with a digit gets
+    a ``p`` prefix, and a Python keyword gets a trailing ``_``.
+    A name that collides with a reserved name (such as ``norm``/``z``/``escale``), with an
+    argument of the constructor or of the hooks (such as ``path``/``energy``), or with another
+    sanitized name gets a numeric suffix.
     """
     name = re.sub(r"\W+", "_", raw.strip()).strip("_")
     if not name:
@@ -79,6 +79,8 @@ def _file_signature(path: str) -> tuple[int, int]:
     return stat.st_mtime_ns, stat.st_size
 
 
+# Cached: a FITS file read once, whatever the components built on it; the signature of
+# the file reloads it when it changes.
 @lru_cache(maxsize=16)
 def _load_ogip_table(path: str, signature: tuple[int, int]) -> _OGIPTable:
     """Read and validate an OGIP 92-009 table-model FITS file, once per process."""
@@ -187,6 +189,7 @@ def _load_ogip_table(path: str, signature: tuple[int, int]) -> _OGIPTable:
     )
 
 
+# Cached: components on the same band share the arrays by identity, so are batched.
 @lru_cache(maxsize=16)
 def _restricted_ogip_table(
     path: str, signature: tuple[int, int], e_min: float, e_max: float
@@ -220,7 +223,7 @@ class _TableComponent(ModelComponent):
 
     The concrete classes pick their algebra by also subclassing ``AdditiveComponent`` or
     ``MultiplicativeComponent``. The tabulated arrays are fields, so an evaluation receives
-    them as arguments; ``table`` keeps the host-side metadata (grids, limits, names).
+    them as arguments, while ``table`` keeps the host-side metadata (grids, limits, names).
     """
 
     #: The interpolation and additional parameters, named after the FITS file.
@@ -277,8 +280,8 @@ class _TableComponent(ModelComponent):
         self.z = to_param(values.get("z"), 0.0) if table.redshift else None
 
     def prepare(self, e_low, e_high) -> _TableComponent:
-        """Itself, once checked that ``energy_band`` kept every energy of the file that
-        these bins reach."""
+        """Return the component itself, after checking that ``energy_band`` kept every energy
+        of the file that these bins reach."""
         lo, hi = float(np.min(e_low)), float(np.max(e_high))
         edges, (file_lo, file_hi) = self.e_edges, self.table.energy_range
         if (lo < edges[0] and edges[0] > file_lo) or (hi > edges[-1] and edges[-1] < file_hi):
@@ -308,9 +311,9 @@ class _TableComponent(ModelComponent):
 
         Returns the combined ``INTPSPEC + sum_i q_i * ADDSP_i`` array over the table's
         native energy bins. Parameters outside the tabulated grid are clipped to the
-        edge (XSPEC raises a hard error there; clipping keeps MCMC alive and mirrors
+        edge (XSPEC raises a hard error there, but clipping keeps MCMC alive and mirrors
         what APEC does with kT). METHOD=1 parameters interpolate with logarithmic
-        weights in the parameter value; the spectra are always combined linearly.
+        weights in the parameter value. The spectra are always combined linearly.
         """
         table = self.table
         names = [name for name, _ in self.table_params]
@@ -351,7 +354,7 @@ class ATable(_TableComponent, AdditiveComponent):
     r"""Additive OGIP table model — the equivalent of XSPEC's `atable{file}`.
 
     The tabulated spectra are per-bin integrated photon fluxes
-    $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$; they are interpolated
+    $\left[\frac{\text{photons}}{\text{cm}^2\text{s}}\right]$. They are interpolated
     multilinearly over the parameter grid and redistributed onto the requested bins
     proportionally to overlap (integral preserving):
 
@@ -412,7 +415,7 @@ class ATable(_TableComponent, AdditiveComponent):
 class MTable(_TableComponent, MultiplicativeComponent):
     r"""Multiplicative OGIP table model — the equivalent of XSPEC's `mtable{file}`.
 
-    The tabulated values are dimensionless multiplicative factors; the factor applied
+    The tabulated values are dimensionless multiplicative factors. The factor applied
     to an output bin is their width-weighted average over the covered table bins:
 
     $$ \mathcal{M}(E_\min, E_\max) =
@@ -441,7 +444,7 @@ class MTable(_TableComponent, MultiplicativeComponent):
         node (XSPEC raises a hard error instead) — keep priors inside the grid.
         Bins fully outside the tabulated energy range use `LOELIMIT`/`HIELIMIT` from
         the file when present, and 1.0 otherwise. A bin partially covering the low end
-        of the table averages over its covered fraction; XSPEC 12.15.1 drops such bins
+        of the table averages over its covered fraction. XSPEC 12.15.1 drops such bins
         entirely (asymmetrically with the high end) — jaxspec keeps the symmetric,
         integral-consistent behaviour. Instances built from the same file share one
         in-memory copy of the table.
@@ -488,8 +491,8 @@ class MTable(_TableComponent, MultiplicativeComponent):
         return jnp.where(bins.e_high > bins.e_low, factor, 0.0)
 
     def factor(self, energy, **values):
-        """Pointwise factor (step function over the table bins) for direct calls;
-        the fit hot path goes through the exact bin-averaged ``_factor`` instead."""
+        """Pointwise factor (step function over the table bins) for direct calls.
+        The fit hot path goes through the exact bin-averaged ``_factor`` instead."""
         table_values = self._interpolated_table_values(values)
         edges = jnp.asarray(self.e_edges)
         scaled = energy * self._energy_scale(values)[0]

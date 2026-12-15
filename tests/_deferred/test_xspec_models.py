@@ -59,8 +59,8 @@ models_to_test = [
     AdditiveModelTestSetup(
         name_xspec="lorentz",
         name_jaxspec="Lorentz()",
-        parameters={"E_l": 3, "sigma": 1, "norm": 1},
-        parameters_order=["E_l", "sigma", "norm"],
+        parameters={"El": 3, "sigma": 1, "norm": 1},
+        parameters_order=["El", "sigma", "norm"],
         weight=1
         / 1.02475,  # There is an epsilon in XSPEC to avoid division by zero which add a 2% bias
         required_tol=2e-1,  # The bias is too large to be corrected by the weight above, I shall find why
@@ -69,8 +69,8 @@ models_to_test = [
     AdditiveModelTestSetup(
         name_xspec="gauss",
         name_jaxspec="Gauss()",
-        parameters={"E_l": 3, "sigma": 1, "norm": 1},
-        parameters_order=["E_l", "sigma", "norm"],
+        parameters={"El": 3, "sigma": 1, "norm": 1},
+        parameters_order=["El", "sigma", "norm"],
         energy_range=(4, 9, 10000),
     ),
     AdditiveModelTestSetup(
