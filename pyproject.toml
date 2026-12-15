@@ -42,7 +42,7 @@ docs = [
 ]
 test = [
     "pytest-cov>=4.1,<8.0",
-    "pytest>=8.0.0,<9",
+    "pytest>=8.0.0,<10",
     # tests/test_docs.py runs the notebooks of the documentation
     "nbclient>=0.10",
     "ipykernel>=6.29",
