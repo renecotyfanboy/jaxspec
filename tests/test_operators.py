@@ -124,7 +124,9 @@ def test_the_gradients_are_those_of_finite_differences(name, value):
     def total(x):
         return jnp.sum(model.photon_flux(IN_LOG.e_low, IN_LOG.e_high, params={name: x}) * weight)
 
-    step = 1e-6 * value
+    # The total barely moves with sigma: a step of 1e-6 leaves the difference to rounding
+    # (4e-5 on Linux); 1e-4 agrees to 5e-9.
+    step = 1e-4 * value
     numerical = (total(value + step) - total(value - step)) / (2 * step)
     np.testing.assert_allclose(jax.grad(total)(value), numerical, rtol=1e-5)
 
