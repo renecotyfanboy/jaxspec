@@ -379,7 +379,9 @@ def test_line_without_width_is_a_delta_line(name, sigma, jit):
 
 
 @pytest.mark.parametrize("cls", [Gauss, Lorentz])
-@pytest.mark.parametrize("position", [{"El": 1.5}, {"lambdal": _HC / 1.5}, {"nul": 1.5 / _H}])
+# No frequency: E / h rounds an edge one ulp either way, by the jax version and the array
+# shape. A frequency takes the branch of an energy, which El tests.
+@pytest.mark.parametrize("position", [{"El": 1.5}, {"lambdal": _HC / 1.5}])
 def test_delta_line_on_a_bin_edge_goes_to_the_upper_bin(cls, position):
     flux = cls(**position, sigma=0.0).photon_flux(LINE_EDGES[:-1], LINE_EDGES[1:])
 
