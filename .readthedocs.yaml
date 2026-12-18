@@ -21,8 +21,8 @@ build:
       - pip install --group docs
     build:
       html:
-        # Nothing but the site is made here. The notebooks are run beforehand, and the
-        # pages scripts/render_notebooks.py writes from them are committed with them.
+        # Nothing but the site is made here. The notebooks are run beforehand, and
+        # committed with the outputs their pages show.
         - zensical build
     post_build:
       # Copy the built site into the directory Read the Docs publishes

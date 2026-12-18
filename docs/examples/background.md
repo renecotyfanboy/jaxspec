@@ -378,5 +378,5 @@ model.add_background(lot, bkg, bkg_model.named("bkg"))
 If the background was measured only once for all the observations of the lot, you can
 give this single background observation instead: `model.add_background(lot, bkg_obs)`. It
 is then rescaled to each observation of the lot. The
-[pulse by pulse analysis](../analysis/pulse_by_pulse.md) shows a fit of 99 spectra with
+[pulse by pulse analysis](../analysis/pulse_by_pulse.ipynb) shows a fit of 99 spectra with
 their backgrounds.

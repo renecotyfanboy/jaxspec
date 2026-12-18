@@ -50,24 +50,6 @@ jobs:
       - name: Ruff format check
         run: uvx ruff@0.8.4 format --check src tests
 
-  pages:
-    # Read the Docs builds the committed pages of the notebooks: they must be those
-    # scripts/render_notebooks.py writes from them. The fast tests check it too, but
-    # `changes` leaves `docs/` out: this job runs on every change, with Python alone.
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Write the pages of the notebooks again
-        run: python scripts/render_notebooks.py
-      - name: Check that they are the committed ones
-        run: |
-          git add --all docs
-          git diff --cached --exit-code --stat
-
   fast-tests:
     runs-on: ubuntu-latest
     needs: changes

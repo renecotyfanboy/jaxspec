@@ -1,0 +1,30 @@
+{#- The pages of the notebooks of docs/ (zensical.toml), as Zensical writes them, except for
+    the progress bars of the fits. Zensical draws those with the script of Jupyter widgets,
+    which needs require.js, and require.js breaks the mermaid drawings. Here they are drawn
+    from the state of the widgets saved in the notebook, without a script. -#}
+{% extends "mkdocs_html/notebook.html.j2" %}
+
+{#- The script of the widgets, and their state. -#}
+{% block header %}{% endblock header %}
+{% block footer %}{% endblock footer %}
+
+{#- A widget as HTML: a progress bar between its two texts. -#}
+{% macro widget(id, state) -%}
+  {%- set model = state[id] -%}
+  {%- if model.model_name in ("HBoxModel", "VBoxModel") -%}
+    {%- for child in model.state.children %} {{ widget(child | replace("IPY_MODEL_", ""), state) }}{% endfor -%}
+  {%- elif model.model_name == "HTMLModel" -%}
+    {{ model.state.value }}
+  {%- elif model.model_name in ("FloatProgressModel", "IntProgressModel") -%}
+    <progress value="{{ model.state.value }}" max="{{ model.state.max }}"></progress>
+  {%- endif -%}
+{%- endmacro %}
+
+{% block data_widget_view scoped %}
+  {%- set state = nb.metadata.get("widgets", {}).get("application/vnd.jupyter.widget-state+json", {}).get("state", {}) -%}
+  {%- set id = output.data["application/vnd.jupyter.widget-view+json"].model_id -%}
+  {#- A widget whose state was not saved shows nothing. -#}
+  {%- if id in state -%}
+    <div class="jp-RenderedText jp-OutputArea-output"><pre>{{ widget(id, state) }}</pre></div>
+  {%- endif -%}
+{% endblock data_widget_view %}

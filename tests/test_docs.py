@@ -1,18 +1,14 @@
 """The notebooks of the documentation.
 
-Zensical builds pages from Markdown: ``scripts/render_notebooks.py`` writes each notebook
-of ``docs/`` as a page, with the outputs it was saved with, and the page is committed with
-its notebook. Read the Docs builds the site from what is committed: it runs no notebook
-and writes no page. Three things can go wrong, and each has its test. The first two read
-the files, and run with the fast subset:
+Zensical shows each notebook of ``docs/`` as a page, with the outputs it was saved with:
+Read the Docs runs no notebook. Two things can go wrong, and each has its test:
 
-* **A notebook that cannot be written as a page**: saved with a cell that was not run,
-  with an error, or with an output the script cannot show.
-* **A page that is not the one its notebook gives**: the notebook changed, and the script
-  was not run again, or what it wrote was not committed.
-* **A notebook that no longer runs.** Each one runs in a fresh kernel, from its first
-  cell to its last, and nothing is written back. They fit for real, from a few seconds to
-  more than an hour each, so they only run when asked for::
+* **A notebook saved without its outputs**: a cell that was not run, or that ended in an
+  error. Its page would show nothing, or a traceback. This test reads the files, and runs
+  with the fast subset.
+* **A notebook that no longer runs.** Each one runs in a fresh kernel, from its first cell
+  to its last, and nothing is written back. They fit for real, from a few seconds to more
+  than an hour each, so they only run when asked for::
 
       pytest tests/test_docs.py --notebooks -k load_data
 
@@ -22,71 +18,27 @@ the files, and run with the fast subset:
 """
 
 import json
-import runpy
 
 from pathlib import Path
 
 import pytest
 
-renderer = runpy.run_path(str(Path(__file__).parent.parent / "scripts" / "render_notebooks.py"))
-each_notebook = pytest.mark.parametrize(
-    "notebook", renderer["notebooks"](), ids=lambda path: path.stem
-)
+DOCS = Path(__file__).parent.parent / "docs"
+# The notebooks of the documentation, without the checkpoints Jupyter leaves.
+NOTEBOOKS = sorted(p for p in DOCS.rglob("*.ipynb") if ".ipynb_checkpoints" not in p.parts)
+each_notebook = pytest.mark.parametrize("notebook", NOTEBOOKS, ids=lambda path: path.stem)
 
 
 @each_notebook
-def test_notebook_renders(notebook):
-    """A notebook was run, without error, and its page holds its code and its figures."""
+def test_notebook_was_run(notebook):
+    """Each code cell of the notebook was run, without error."""
     cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
-    code = [cell for cell in cells if cell["cell_type"] == "code"]
-    errors = [
-        output["ename"]
-        for cell in code
-        for output in cell["outputs"]
-        if output["output_type"] == "error"
-    ]
+    code = [c for c in cells if c["cell_type"] == "code" and "".join(c["source"]).strip()]
+    not_run = ["".join(c["source"]).splitlines()[0] for c in code if c["execution_count"] is None]
+    errors = [o["ename"] for c in code for o in c["outputs"] if o["output_type"] == "error"]
+
+    assert not not_run, f"{notebook.name} has cells that were not run: {not_run}"
     assert not errors, f"{notebook.name} was saved with an error: {errors}"
-
-    page, figures = renderer["render"](notebook)
-
-    for cell in code:
-        assert "".join(cell["source"]).rstrip() in page
-    assert page.count(f"]({notebook.stem}_files/") == len(figures)
-
-
-@each_notebook
-def test_the_page_of_a_notebook_is_the_one_the_script_writes(notebook):
-    """The page and the figures next to a notebook are those it gives now."""
-    page = notebook.with_suffix(".md")
-    folder = notebook.with_name(f"{notebook.stem}_files")
-    there = (
-        page.read_text(encoding="utf-8") if page.is_file() else None,
-        {path.name: path.read_bytes() for path in folder.glob("[!.]*")},
-    )
-
-    # Compared before the assertion: pytest would print megabytes of figures to report it.
-    up_to_date = there == renderer["render"](notebook)
-
-    assert up_to_date, (
-        f"{page.name} is not the page {notebook.name} gives: run "
-        "`python scripts/render_notebooks.py` and commit what it writes."
-    )
-
-
-def test_a_notebook_with_a_cell_that_was_not_run_is_refused(tmp_path):
-    """Building the documentation runs nothing: what an unrun cell gives cannot be shown."""
-    cell = {
-        "cell_type": "code",
-        "source": ["result = fitter.fit()"],
-        "outputs": [],
-        "metadata": {},
-        "execution_count": None,
-    }
-    notebook = tmp_path / "unrun.ipynb"
-    notebook.write_text(json.dumps({"cells": [cell], "metadata": {}, "nbformat": 4}))
-
-    with pytest.raises(ValueError, match=r"unrun\.ipynb.*was not run"):
-        renderer["render"](notebook)
 
 
 @pytest.mark.slow

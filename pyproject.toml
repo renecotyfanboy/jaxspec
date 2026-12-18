@@ -36,7 +36,10 @@ jaxspec-debug-info = "jaxspec.scripts.debug:debug_info"
 
 [dependency-groups]
 docs = [
-    "zensical>=0.1.1,<0.2",
+    # 0.1.7 shows the notebooks of docs/ as pages, through nbconvert and jupytext
+    "zensical>=0.1.7,<0.2",
+    "nbconvert>=7.16,<8",
+    "jupytext>=1.16,<2",
     # 1.0.4 fails with pymdown-extensions 13, which Zensical accepts
     "mkdocstrings[python]>=1.0.8,<1.1",
 ]

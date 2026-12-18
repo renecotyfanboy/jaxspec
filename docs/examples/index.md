@@ -9,7 +9,7 @@
     A quick overview of the general fitting workflow.
 
 
--   [__Load your data in `jaxspec`__](load_data.md)
+-   [__Load your data in `jaxspec`__](load_data.ipynb)
 
     ---
 
@@ -41,20 +41,20 @@
 
     Add an observed background in your spectral model.
 
--   [__Good practices for MCMC results__](work_with_arviz.md)
+-   [__Good practices for MCMC results__](work_with_arviz.ipynb)
 
     ---
 
     Use `arviz` to assess the quality of your fit
 
 
--   [__Interface with other frameworks__](external_samplers.md)
+-   [__Interface with other frameworks__](external_samplers.ipynb)
 
     ---
 
     Use `jaxspec` likelihood in other packages
 
--   [__Cross-calibration between instruments__](calibration.md)
+-   [__Cross-calibration between instruments__](calibration.ipynb)
 
     ---
 

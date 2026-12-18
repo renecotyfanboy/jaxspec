@@ -23,10 +23,10 @@ contribution for each of its additive components. For instance,
 `Tbabs() * (Powerlaw() + Blackbodyrad())` gives two contributions: the power law followed
 by the absorption, and the black body followed by the absorption. Each use of a component
 in a model is a single node of the graph. Here, there is only one `Tbabs` node, and both
-contributions go through it (see [Spectral models as paths](../dev/spectral_model.md)).
+contributions go through it (see [Spectral models as paths](../dev/spectral_model.ipynb)).
 
 The [fitting example](../examples/fitting_example.md#perform-the-inference) shows the
-graph of this model for one observation. The page on [the graph engine](../dev/graph.md)
+graph of this model for one observation. The page on [the graph engine](../dev/graph.ipynb)
 shows how to build such graphs by hand, node by node.
 
 In the drawing, each spectral model has one line. The contributions of the model share
@@ -41,7 +41,7 @@ give its expected counts. You can also get each contribution separately with
 A background model adds two contributions to the graph. The first one goes into the
 background spectrum. The second one goes into the source spectrum, and is scaled by the
 ratio of the two extraction areas. The page
-[Forward models, case by case](../dev/forward_model.md) shows the graph obtained for each
+[Forward models, case by case](../dev/forward_model.ipynb) shows the graph obtained for each
 way of building a model.
 
 ## Lots
@@ -81,7 +81,7 @@ product of the fixed steps of each path (effective area, redistribution, groupin
 is stored as a single matrix. Single numbers, such as the exposures, are applied before
 this matrix. When several paths go through the same response into observations with the
 same grouping, they share this matrix, and their contributions are multiplied in a single
-product. The page [What is computed once](../dev/evaluation.md) illustrates this with the
+product. The page [What is computed once](../dev/evaluation.ipynb) illustrates this with the
 example observations.
 
 A fit only needs the total counts of each observation. In this case, the contributions
@@ -95,5 +95,5 @@ embedded in the compiled code as constants. The fitters already do this. If you 
 your own function around [`model.forward`][jaxspec.forward.model.Model.forward], you
 should pass `model.arrays` as an argument too.
 
-Finally, the page [From the graph to the fit](../dev/inference.md) follows a model from
+Finally, the page [From the graph to the fit](../dev/inference.ipynb) follows a model from
 its graph to the NumPyro model, the fitters and the result.
