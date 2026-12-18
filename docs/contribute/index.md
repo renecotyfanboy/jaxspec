@@ -60,36 +60,30 @@ uv run pre-commit install
 ## Building the documentation
 
 The documentation site is built by [Zensical](https://zensical.org) from the Markdown
-pages of `docs/`. You can build and serve it locally with the following command.
+pages and the notebooks of `docs/`. You can build and serve it locally with the following
+command.
 
 ```bash
 uv run zensical serve
 ```
 
-Zensical only reads Markdown files. Each notebook is therefore converted into a Markdown
-page, which contains the outputs saved in the notebook. For instance, `load_data.ipynb`
-gives the page `load_data.md` and the figures stored in `load_data_files/`. The build of
-the site does not run any notebook and does not write any of these pages, neither on Read
-the Docs nor on your machine. Indeed, some notebooks take more than an hour to run, and
-some of them need data that are only available locally. For this reason, each notebook is
-committed with its outputs, together with its page.
-
-You should always edit the notebook, and never its page. After a change, run the notebook
-in place, generate its page again with the following commands, and commit the notebook,
-the page and the figures together.
+Each notebook is a page of the site, which shows the outputs saved in the notebook. The
+build of the site does not run any notebook, neither on Read the Docs nor on your machine.
+Indeed, some notebooks take more than an hour to run, and some of them need data that are
+only available locally. For this reason, each notebook is committed with its outputs.
+After a change to a notebook, run it in place and commit it.
 
 ```bash
 uv run jupyter nbconvert --to notebook --execute --inplace docs/examples/load_data.ipynb
-uv run python scripts/render_notebooks.py
 ```
 
-The script raises an error if a notebook contains a cell that was not run. The tests check
-that every page is up to date with its notebook. They can also run the notebooks when you
-ask for it, which takes from a few seconds to more than an hour for each notebook.
+The tests check that every cell of every notebook was run without error. They can also
+run the notebooks when you ask for it, which takes from a few seconds to more than an hour
+for each notebook.
 
 ```bash
 uv run pytest tests/test_docs.py --notebooks -k load_data
 ```
 
-To add a new notebook to the site, add a line for its page in the `nav` section of
+To add a new notebook to the site, add a line for it in the `nav` section of
 `zensical.toml`.

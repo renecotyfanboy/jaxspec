@@ -18,8 +18,7 @@ uv run pytest tests/test_results_smoke.py    # all a FitResult gives, on tiny fi
 uv run pytest tests/test_imports.py          # every module imports, the layering holds (~30 s)
 uvx ruff@0.8.4 check src tests               # the version CI and pre-commit pin
 uvx ruff@0.8.4 format --check src tests
-uv run python scripts/render_notebooks.py    # after a change to a notebook: its page, to commit
-uv run zensical build --strict               # after a change to a page or to a docstring
+uv run zensical build --strict               # after a change to a page, a notebook or a docstring
 ```
 
 - Python 3.12.
@@ -180,17 +179,14 @@ hints on what a user calls, and what a module exports in its `__all__`.
 - Notebooks live under `docs/` (others are gitignored) and the build does not execute
   them: their outputs are committed. Run again the cells you change, and leave the rest of
   the file byte for byte.
-- Zensical reads Markdown only: `scripts/render_notebooks.py` writes each notebook as a
-  page next to it (`load_data.md` and `load_data_files/` for `load_data.ipynb`). The pages
-  are committed: Read the Docs builds the site and nothing else. Edit the notebook, never
-  the page, then run the script and hand over the notebook, its page and its figures
-  together. The script runs no notebook, and refuses one with a cell that was not run.
-  Links in a notebook are those of a page:
-  `[plot_ppc](../references/plots.md#jaxspec.plot.plot_ppc)`. A new notebook takes a line
-  in the `nav` of `zensical.toml`.
-- `tests/test_docs.py` checks that every page is the one its notebook gives, in the fast
-  subset (and the `pages` job of CI on every change). `--notebooks` also runs the
-  notebooks, from seconds to more than an hour each: run those you changed (`-k`).
+- Zensical shows each notebook as a page, with the outputs it was saved with: Read the
+  Docs builds the site and runs no notebook. Links in a notebook name the file of the
+  page: `[the graph engine](../dev/graph.ipynb)` for a notebook,
+  `[plot_ppc](../references/plots.md#jaxspec.plot.plot_ppc)` for a Markdown page. A new
+  notebook takes a line in the `nav` of `zensical.toml`.
+- `tests/test_docs.py` checks that each code cell of a notebook was run, without error, in
+  the fast subset. `--notebooks` also runs the notebooks, from seconds to more than an hour
+  each: run those you changed (`-k`).
 - A change a user can see gets an entry in `CHANGELOG.md`, under `## [0.5.0] — unreleased`.
 
 ## Scope of a change

@@ -1,7 +1,6 @@
 # The documentation site, built by Zensical (https://zensical.org):
 #
 #     zensical serve                       # or `zensical build`, into site/
-#     python scripts/render_notebooks.py   # after a change to a notebook: its page
 
 [project]
 site_name = "jaxspec"
@@ -16,7 +15,6 @@ watch = ["src/jaxspec"]
 extra_css = [
   "css/material.css",
   "css/mkdocstrings.css",
-  "css/notebook.css",
   "css/xarray.css",
 ]
 extra_javascript = [
@@ -26,13 +24,11 @@ extra_javascript = [
 ]
 
 # The spatial-spectral mixing page stays out of the site for now. Its notebook stays in
-# docs/analysis/, where scripts/render_notebooks.py and the tests still read it.
+# docs/analysis/, where the tests still read it.
 exclude_docs = """
 analysis/spatial_spectral_mixing*
 """
 
-# The pages of the notebooks (`load_data.md` for `load_data.ipynb`) are written by
-# scripts/render_notebooks.py, and committed with them.
 nav = [
   { "Home" = [
     { "Welcome" = "index.md" },
@@ -42,20 +38,20 @@ nav = [
   { "Examples" = [
     { "Index" = "examples/index.md" },
     { "Spectral fitting speedrun" = "examples/fitting_example.md" },
-    { "Load your own data" = "examples/load_data.md" },
+    { "Load your own data" = "examples/load_data.ipynb" },
     { "Model building made easy" = "examples/build_model.md" },
     { "Generate mock data" = "examples/fakeits.md" },
     { "Add a background" = "examples/background.md" },
-    { "Good practices for MCMC" = "examples/work_with_arviz.md" },
-    { "Interface with other frameworks" = "examples/external_samplers.md" },
-    { "Cross calibration" = "examples/calibration.md" },
+    { "Good practices for MCMC" = "examples/work_with_arviz.ipynb" },
+    { "Interface with other frameworks" = "examples/external_samplers.ipynb" },
+    { "Cross calibration" = "examples/calibration.ipynb" },
     { "Setting the parameters" = "examples/parameters.md" },
     { "Table models" = "examples/table_models.md" },
   ] },
   { "Example analysis" = [
-    { "Pulse by pulse spectroscopy" = "analysis/pulse_by_pulse.md" },
-    { "Multi-instrument spectroscopy" = "analysis/multi_instrument.md" },
-    { "High-resolution spectroscopy" = "analysis/high_resolution.md" },
+    { "Pulse by pulse spectroscopy" = "analysis/pulse_by_pulse.ipynb" },
+    { "Multi-instrument spectroscopy" = "analysis/multi_instrument.ipynb" },
+    { "High-resolution spectroscopy" = "analysis/high_resolution.ipynb" },
   ] },
   { "API Reference" = [
     { "Spectral model base" = "references/model.md" },
@@ -77,11 +73,11 @@ nav = [
   { "Developers" = [
     { "Index" = "contribute/index.md" },
     { "Internal working" = "contribute/internal.md" },
-    { "The graph engine" = "dev/graph.md" },
-    { "Spectral models as paths" = "dev/spectral_model.md" },
-    { "Forward models, case by case" = "dev/forward_model.md" },
-    { "What is computed once" = "dev/evaluation.md" },
-    { "From the graph to the fit" = "dev/inference.md" },
+    { "The graph engine" = "dev/graph.ipynb" },
+    { "Spectral models as paths" = "dev/spectral_model.ipynb" },
+    { "Forward models, case by case" = "dev/forward_model.ipynb" },
+    { "What is computed once" = "dev/evaluation.ipynb" },
+    { "From the graph to the fit" = "dev/inference.ipynb" },
     { "Reading OGIP files" = "dev/ogip-input-validation.md" },
   ] },
 ]
@@ -122,6 +118,18 @@ accent = "blue"
 toggle.icon = "lucide/sun"
 toggle.name = "Switch to light mode"
 
+# Each notebook of docs/ is a page, with the outputs it was saved with: the build runs none
+# of them.
+[project.plugins.mkdocs-jupyter]
+# The notebooks only. By default jupytext also reads each Markdown page, and runs pandoc on
+# the reference pages, whose `:::` lines look like its own blocks.
+include = ["*.ipynb"]
+# The text cells are Markdown of the site: its extensions, its links to the other pages.
+markdown_cell_processor = "mkdocs"
+no_prompt = true
+# The progress bars of the fits, drawn without a script.
+custom_template = "notebook.html.j2"
+
 [project.plugins.mkdocstrings]
 default_handler = "python"
 
@@ -147,11 +155,11 @@ modernize_annotations = true
 # llms.txt at the root of the site: the pages by section, each with a Markdown copy
 [project.plugins.llmstxt.sections]
 "Getting started" = ["index.md", "frontpage/installation.md", "migration-0.5.md"]
-"Examples" = ["examples/*.md"]
-"Example analysis" = ["analysis/*.md"]
+"Examples" = ["examples/*.md", "examples/*.ipynb"]
+"Example analysis" = ["analysis/*.ipynb"]
 "API Reference" = ["references/*.md"]
 "FAQ" = ["faq/*.md"]
-"Developers" = ["contribute/*.md", "dev/*.md"]
+"Developers" = ["contribute/*.md", "dev/*.md", "dev/*.ipynb"]
 
 [project.markdown_extensions]
 # Python Markdown
@@ -165,9 +173,6 @@ toc = { permalink = true, toc_depth = 3 }
 # Python Markdown Extensions
 pymdownx.arithmatex.generic = true
 pymdownx.betterem.smart_enable = "all"
-# `/// html | div.result`: the block of the theme under a code block, which holds what the
-# cells of a notebook show (scripts/render_notebooks.py)
-pymdownx.blocks.html = {}
 pymdownx.caret = {}
 pymdownx.details = {}
 pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
