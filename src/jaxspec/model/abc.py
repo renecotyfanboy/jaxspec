@@ -66,9 +66,14 @@ class ModelComponent(Parametrised):
 
     def named(self, name: str) -> SpectralModel:
         """Return a spectral model made of this component alone, named ``name``."""
+        return self._alone.named(name)
+
+    @property
+    def _alone(self) -> SpectralModel:
+        """The spectral model made of this component alone."""
         from .spectral import SpectralModel
 
-        return SpectralModel.from_component(self).named(name)
+        return SpectralModel.from_component(self)
 
     @property
     def _model_name(self) -> str:
@@ -76,19 +81,13 @@ class ModelComponent(Parametrised):
         return self.name or f"{type(self).__name__.lower()}_1"
 
     def __add__(self, other):
-        from .spectral import SpectralModel
-
-        return SpectralModel.from_component(self) + other
+        return self._alone + other
 
     def __mul__(self, other):
-        from .spectral import SpectralModel
-
-        return SpectralModel.from_component(self) * other
+        return self._alone * other
 
     def __matmul__(self, other):
-        from .spectral import SpectralModel
-
-        return SpectralModel.from_component(self) @ other
+        return self._alone @ other
 
 
 class AdditiveComponent(ModelComponent):

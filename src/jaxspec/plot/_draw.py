@@ -177,13 +177,13 @@ def _draw_residuals(
         raise ValueError(f"Unknown residuals: {kind!r}. Must be one of {list(_RESIDUAL_LABELS)}.")
     counts = np.asarray(counts, dtype=np.float64)
     observed, model, errors = bins.counts(observed), bins.counts(counts), bins.errors(errors)
-    mean = model if model.ndim == 1 else model.reshape(-1, model.shape[-1]).mean(axis=0)
+    draws = model.reshape(-1, model.shape[-1])  # one spectrum is a single draw
+    mean = draws.mean(axis=0)
     if errors is not None:  # the errors of the data, as XSPEC's delchi
         variance = np.square(errors)
     elif model.ndim == 1:
         variance = model
     else:
-        draws = model.reshape(-1, model.shape[-1])
         # Counts drawn from the model (whole numbers) carry the Poisson noise, down to the
         # variance of one draw of 1 among them where they are all 0; expected counts do not,
         # and get it added.

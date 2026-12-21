@@ -88,7 +88,7 @@ class Expected:
         """The counts of each contribution into each of ``outputs``, as
         ``{output: {label: counts}}``. In a lot, the counts are taken at ``index``."""
         result, model = self._result, self._result.model
-        draws = result._draws()
+        draws = {k: v.reshape(-1, *v.shape[2:]) for k, v in result.input_parameters.items()}
         # The free values give lax.map its draws; with none free, map over all the values
         # (the fixed ones repeated) so that each draw still has its row.
         free = {name: value for name, value in draws.items() if name in result._free} or draws

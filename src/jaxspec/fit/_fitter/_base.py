@@ -14,10 +14,10 @@ from numpyro.infer import Predictive
 from xarray import DataTree
 
 from ...model.spectral import BATCH
+from ...result import FitResult
 
 if TYPE_CHECKING:
     from ...forward.model import Model
-    from ...result import FitResult
 
 #: Prior draws per chain in the prior group of the results.
 _PRIOR_DRAWS = 1000
@@ -186,8 +186,6 @@ class Fitter(ABC):
         )
 
     def _result(self, inference_data) -> FitResult:
-        from ...result import FitResult
-
         return FitResult(self.model.copy(), inference_data)
 
     @abstractmethod

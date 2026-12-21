@@ -105,8 +105,7 @@ class Lot(DataNode):
         # A free Param still holds a value, read only when the model is evaluated outside
         # inference (`model.forward()` without values); the fitters do not start from it.
         # A lot has no component default to take, so it is NaN: visible, never plausible.
-        start = np.full(x.shape(), np.nan)
-        return Param(np.broadcast_to(start, self.shape + np.shape(start)).copy(), x, dims=self.dims)
+        return Param(np.full(self.shape + x.shape(), np.nan), x, dims=self.dims)
 
     def counts_scale(self, background: Lot | Observation) -> DiagonalNode:
         """The `Observation.counts_scale` of each observation for its background.

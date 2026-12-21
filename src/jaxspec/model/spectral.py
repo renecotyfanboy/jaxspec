@@ -99,7 +99,7 @@ class ComponentNode(Node):
         for grid, on_grid in self.by_grid(spaces).items():
             value = compute(grid)
             done |= dict.fromkeys(on_grid, value)
-        return {label: done[label] for label in spaces}
+        return done
 
     def apply(self, flows, spaces, **params):
         """Apply `_apply` element by element along the leading axes of its parameters and inputs.
@@ -532,7 +532,7 @@ def _as_model(x) -> SpectralModel:
 
 def _merged(first: tuple, second: tuple) -> tuple:
     """Return the components of both tuples, each one once, in the order they are written."""
-    return first + tuple(c for c in second if not any(c is known for known in first))
+    return tuple(dict.fromkeys(first + second))
 
 
 def increment_name(name: str, used_names: set) -> str:

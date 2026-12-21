@@ -2,18 +2,13 @@ from __future__ import annotations
 
 import re
 
-from typing import TYPE_CHECKING
-
 import jax
 
 from jax import random
 from numpyro.primitives import Messenger
 
+from ...result import FitResult
 from ._base import Fitter
-
-if TYPE_CHECKING:
-    from ...result import FitResult
-
 
 #: The bits of jaxns' termination reason that are no convergence: a budget spent (max
 #: samples, max likelihood evaluations) or a failure (efficiency too low, live points on a
@@ -29,10 +24,7 @@ def _converged(reason: int) -> bool:
 
 def _sanitise_name(name: str) -> str:
     """Turn ``name`` into a Python identifier."""
-    sanitised = re.sub(r"[^A-Za-z0-9_]", "_", name)
-    if sanitised and sanitised[0].isdigit():
-        sanitised = "_" + sanitised
-    return sanitised
+    return re.sub(r"\W|^(?=\d)", "_", name, flags=re.ASCII)
 
 
 class _RenameSites(Messenger):
