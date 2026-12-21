@@ -16,7 +16,7 @@ dependencies = [
     "jax>=0.5.0,<0.11",
     "numpy<2.6",
     "pandas>=2.2.0,<3",
-    "astropy>=6.0.0,<8",
+    "astropy>=6.0.0,<9",
     "networkx~=3.1",
     "equinox>=0.13.8",
     "treescope>=0.1.10",
