@@ -62,6 +62,7 @@ However, each observation can have its own effective area.
         - AreaFactor
         - AreaTilt
         - EnergyShift
+        - Pileup
       show_root_heading: false
       show_root_toc_entry: false
       heading_level: 3
