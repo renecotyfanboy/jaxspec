@@ -41,8 +41,9 @@ def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
     included, is replaced by a single node. This node is the product of the nodes of the
     run, and the product is computed only once.
 
-    - A factor that is a single number commutes with the other nodes, so `fuse` moves it
-      before the run.
+    - A factor that is a single number stays out of the products. Between two nodes of a
+      product, it commutes with them, so `fuse` moves it before this product. It crosses
+      no other node, because another path may share this node.
     - Two runs with the same content share a single node.
     - Some runs differ only by the vectors that they start with, for instance the ARFs of
       several regions in front of one RMF. `fuse` keeps these vectors apart from the rest
@@ -54,7 +55,7 @@ def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
     followed = {}  # the starts of the runs each rest of a run follows, by its content
     for part in chain.from_iterable(runs.values()):
         if isinstance(part, list):
-            start, rest = _split(part)
+            start, rest = _split(_fixed(part))
             if rest:
                 followed.setdefault(_key(rest), set()).add(_key(start))
 
@@ -73,12 +74,17 @@ def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
             if not isinstance(part, list):
                 nodes.append(part)
                 continue
-            start, rest = _split(part)
+            fixed = _fixed(part)
+            start, rest = _split(fixed)
             if start and rest and len(followed[_key(rest)]) > 1:
                 pieces = [start, *_cut(rest)]
             else:
-                pieces = _cut(part)
-            nodes += [node_of(piece) for piece in pieces]
+                pieces = _cut(fixed)
+            for piece in pieces:  # a number inside a piece moves before it
+                stop = part.index(piece[-1]) + 1
+                nodes += [node for node in part[:stop] if node.scalar] + [node_of(piece)]
+                part = part[stop:]
+            nodes += part  # the numbers after the last piece
         fused.add_edges_from((u, v, label) for u, v in pairwise(nodes))
     for param, node, argument in feeds(resolved):
         if node in fused:
@@ -87,22 +93,23 @@ def fuse(graph: nx.MultiDiGraph) -> nx.MultiDiGraph:
 
 
 def _runs(path: list[Node]) -> list:
-    """The nodes of `path`, in which each run of fixed linear nodes is given as a list. The
-    factors that are a single number are moved before the run."""
-    nodes, run, scalars = [], [], []
+    """The nodes of `path`, in which each run of fixed linear nodes is given as a list. A
+    run also holds the factors that are a single number, at their place in the path."""
+    nodes, run = [], []
     for node in path:
-        if node.scalar:  # commutes: moved before the run
-            scalars.append(node)
-            continue
-        if node.operator() is not None:
+        if node.scalar or node.operator() is not None:
             run.append(node)
             continue
-        nodes += scalars
         if run:
             nodes.append(run)
         nodes.append(node)
-        run, scalars = [], []
+        run = []
     return nodes
+
+
+def _fixed(run: list[Node]) -> list[Node]:
+    """The fixed linear nodes of a run: the run without its single numbers."""
+    return [node for node in run if not node.scalar]
 
 
 def _split(run: list[Node]) -> tuple[list[Node], list[Node]]:

@@ -226,8 +226,8 @@ def test_areas_in_front_of_one_redistribution_share_its_product():
     np.testing.assert_allclose(evaluate(fused)["A"], evaluate(graph)["A"], rtol=1e-12)
     assert [node.name for node in paths(fused)["far"]] == [
         "far",
-        "A_exposure",
         "far_arf",
+        "A_exposure",
         "A_rmf·A_grouping",
         "A",
     ]
@@ -251,14 +251,36 @@ def test_a_reprojection_onto_wider_bins_stays_before_the_matrix_that_reads_them(
     np.testing.assert_allclose(evaluate(fused)["A"], evaluate(graph)["A"], rtol=1e-12)
     assert [node.name for node in paths(fused)["far"]] == [
         "far",
-        "A_exposure",
         "far_arf",
         "reprojection",
+        "A_exposure",
         "A_elc·A_grouping",
         "A",
     ]
     # Summed after their areas, both are reprojected at once, then multiplied once.
     assert products(lambda: evaluate(fused)) == [(3, 1)]
+
+
+def test_a_number_does_not_cross_a_node_that_another_path_shares():
+    # Two sources into one observation, one of them through a node that is not linear
+    # between the area and the redistribution, as a pile-up. The exposure, moved before the
+    # area, would be before it on one path and after it on the other: a cycle.
+    graph, counts = nx.MultiDiGraph(), DataNode("A", GROUPS)
+    area, rmf, exposure, grouping = instrument("A")
+    piled = [Flat(name="src"), area, Square(name="square"), rmf, exposure, grouping, counts]
+    connect(graph, piled, "src")
+    connect(graph, [Flat(name="bkg", level=0.1), area, rmf, exposure, grouping, counts], "bkg")
+    fused = fuse(graph)
+
+    assert [node.name for node in paths(fused)["bkg"]] == [
+        "bkg",
+        "A_arf",
+        "A_exposure",
+        "A_rmf·A_grouping",
+        "A",
+    ]
+    assert paths(fused)["src"][3:] == paths(fused)["bkg"][2:]
+    np.testing.assert_allclose(evaluate(fused)["A"], evaluate(graph)["A"], rtol=1e-12)
 
 
 def test_a_reprojection_onto_narrower_bins_joins_the_product():
