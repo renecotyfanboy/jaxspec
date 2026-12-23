@@ -1,5 +1,6 @@
 """Instrument effects. They are nodes added to the chain of an observation, and they
-describe how the calibration of the instrument departs from its response.
+describe how the instrument departs from its response: its calibration (`AreaFactor`,
+`AreaTilt`, `EnergyShift`) or the pile-up of its photons (`Pileup`).
 """
 
 from __future__ import annotations
@@ -103,6 +104,124 @@ class EnergyShift(Node):
 
     def apply(self, flows: dict, spaces: dict, *, offset) -> dict:
         return {label: _moved(x, spaces[label], offset, self.margin) for label, x in flows.items()}
+
+
+class Pileup(Node):
+    """Photon pile-up in a CCD frame
+    ([Davis 2001](https://iopscience.iop.org/article/10.1086/323488/pdf)), as the
+    [`pileup`](https://heasarc.gsfc.nasa.gov/docs/software/xspec/manual/XSmodelPileup.html)
+    model of XSPEC. The photons that reach the same region of the detector within one frame
+    are recorded as a single event, which has the sum of their energies. This event is lost
+    when its grade is bad.
+
+    The node takes the rate per energy bin, so its place is between the effective area and
+    the redistribution matrix: ``instrument=(arf, Pileup(...), rmf)``. It sums everything
+    that goes through it, so each observation needs its own node (a lot is one node, and
+    each of its observations piles up on its own). The energy grid of the response must be
+    uniform. An event piled up above the top of the grid is lost.
+
+    Pile-up is not linear in the flux: a source twice as bright gives less than twice the
+    counts. The fluxes of the spectral model are the fluxes without pile-up. The extraction
+    region should contain nearly all the point-spread function.
+
+    When the contributions are returned separately, they share the recorded rate of each
+    energy bin in proportion to their rates in this bin. In a bin that no contribution
+    reaches alone, they share it in proportion to their total rates.
+
+    Parameters:
+        name: The name of the node, e.g. ``"ACIS_pileup"``.
+        alpha: The grade migration: an event of ``p`` piled photons keeps a good grade with
+            a probability ``alpha ** (p - 1)``. A distribution (free), a number (fixed) or a
+            `Param` (shared).
+        psf_frac: The fraction of the counts of the source that can pile up. A distribution
+            (free), a number (fixed) or a `Param` (shared).
+        frame_time: The frame time of the CCD, in s (the ``EXPTIME`` keyword).
+        frac_expo: The fraction of each frame during which the source is exposed, in
+            ``(0, 1]`` (the ``FRACEXPO`` keyword).
+        num_regions: The number of regions over which the piled counts are spread, 1 for a
+            point source.
+        g0: The grade correction for single photons.
+        npiled: The largest number of photons piled up in one frame. XSPEC sums the events
+            of up to ``max_ph - 1`` photons: its ``max_ph`` is ``npiled + 1``.
+    """
+
+    alpha: Param = param(0.5)
+    psf_frac: Param = param(0.95)
+    frame_time: float = eqx.field(static=True, kw_only=True)
+    frac_expo: float = eqx.field(static=True, kw_only=True)
+    num_regions: float = eqx.field(static=True, kw_only=True)
+    g0: float = eqx.field(static=True, kw_only=True)
+    npiled: int = eqx.field(static=True, kw_only=True)
+
+    def __init__(
+        self,
+        name: str,
+        alpha: Any = None,
+        psf_frac: Any = None,
+        *,
+        frame_time: float,
+        frac_expo: float,
+        num_regions: float = 1.0,
+        g0: float = 1.0,
+        npiled: int = 5,
+    ):
+        self.name, self.space, self.alpha, self.psf_frac = name, None, alpha, psf_frac
+        self.frame_time, self.frac_expo = frame_time, frac_expo
+        self.num_regions, self.g0, self.npiled = num_regions, g0, int(np.rint(npiled))
+
+    def needs(self, space):
+        return energy_grid(space, self.name)
+
+    def apply(self, flows: dict, spaces: dict, *, alpha, psf_frac) -> dict:
+        rate = sum(flows.values())
+        recorded = self._recorded(rate, next(iter(spaces.values())), alpha, psf_frac)
+        if len(flows) == 1:
+            return dict.fromkeys(flows, recorded)
+        whole = jnp.sum(rate, -1, keepdims=True)
+        tiny = _tiny(rate)
+
+        def share(x):  # of each bin, or of the whole rate where the bin is empty
+            in_bin = x / jnp.where(rate > tiny, rate, 1.0)
+            overall = jnp.sum(x, -1, keepdims=True) / jnp.where(whole > tiny, whole, 1.0)
+            return jnp.where(rate > tiny, in_bin, overall)
+
+        return {label: share(x) * recorded for label, x in flows.items()}
+
+    def _recorded(self, rate, grid: EnergyGrid, alpha, psf_frac):
+        """The rate that the detector records in each bin of ``grid``, from the ``rate`` that
+        reaches it (the last axis; leading axes are kept)."""
+        # The grid is uniform and starts `start` bins above zero, so p photons of the bins
+        # i_1..i_p sum to the bin i_1 + ... + i_p + (p - 1) * start. The convolutions are
+        # zero-padded: an event piled up above the top of the grid is lost.
+        n = len(grid)
+        start = int(np.rint(grid.e_low[0] / (grid.e_low[1] - grid.e_low[0])))
+        size = self.npiled * n
+        alpha, psf_frac = jnp.expand_dims(alpha, -1), jnp.expand_dims(psf_frac, -1)
+
+        exposed = rate * (psf_frac / self.num_regions / self.frac_expo)
+        total = jnp.sum(exposed, -1, keepdims=True)
+        # An empty spectrum piles up nothing: this keeps its gradients finite.
+        fft = jnp.fft.rfft(exposed / jnp.where(total > _tiny(total), total, 1.0), n=size)
+
+        piled, factor, power = exposed, 1.0, total  # one photon per frame
+        for p in range(2, self.npiled + 1):
+            offset = (p - 1) * start
+            if offset >= n:
+                break
+            power = power * total
+            convolved = jnp.clip(jnp.fft.irfft(fft**p, n=size)[..., : n - offset], min=0)
+            factor = factor * alpha * self.frame_time / p
+            padding = [(0, 0)] * (convolved.ndim - 1) + [(offset, 0)]
+            piled = piled + factor * power * jnp.pad(convolved, padding)
+
+        survival = jnp.exp(-self.frame_time * total / self.g0) * self.num_regions * self.frac_expo
+        return piled * survival + rate * jnp.clip(1.0 - psf_frac, min=0)
+
+
+def _tiny(rate) -> float:
+    """The rate under which a bin counts as empty. The gradient of a share of a rate goes as
+    ``1 / rate**2``, which overflows below this rate and gives NaN."""
+    return float(jnp.finfo(rate.dtype).tiny) ** 0.5
 
 
 def _window(grid: EnergyGrid, margin: float) -> int:

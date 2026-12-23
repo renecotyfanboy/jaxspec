@@ -1,4 +1,4 @@
-from .instrument import AreaFactor, AreaTilt, EnergyShift
+from .instrument import AreaFactor, AreaTilt, EnergyShift, Pileup
 from .lot import Lot
 from .model import Model, fakeit
 from .observation import Observation, load_example_observations
@@ -13,6 +13,7 @@ __all__ = [
     "Lot",
     "Model",
     "Observation",
+    "Pileup",
     "Response",
     "fakeit",
     "load_example_observations",

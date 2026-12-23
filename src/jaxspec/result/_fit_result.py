@@ -121,18 +121,6 @@ class FitResult:
         The values of the free parameters come from the posterior, and the values of the
         fixed parameters are repeated for each draw.
         """
-        leading = self._leading
-        return {k: v.reshape(leading + v.shape[1:]) for k, v in self._draws().items()}
-
-    @property
-    def _leading(self) -> tuple[int, int]:
-        """The leading axes of every value read from the fit: ``(chain, draw)``."""
-        posterior = self.inference_data.posterior
-        return posterior.sizes["chain"], posterior.sizes["draw"]
-
-    def _draws(self) -> dict[str, np.ndarray]:
-        """The value of every parameter for each draw, with shape ``(chain * draw, *shape)``.
-        The free parameters come from the posterior, and the fixed parameters are repeated."""
         posterior = self.inference_data.posterior
         missing = sorted(set(self._free) - set(posterior))
         if missing:
@@ -141,13 +129,18 @@ class FitResult:
                 "must record each value it gives model.forward as a site named after its "
                 "parameter, e.g. numpyro.deterministic(name, value)."
             )
-        n = int(np.prod(self._leading))
         return {
-            name: np.reshape(posterior[name].values, (n, *posterior[name].shape[2:]))
+            name: posterior[name].values
             if name in self._free
-            else np.broadcast_to(self._fixed[name], (n, *np.shape(self._fixed[name])))
+            else np.broadcast_to(self._fixed[name], self._leading + self._fixed[name].shape)
             for name in self._parameters
         }
+
+    @property
+    def _leading(self) -> tuple[int, int]:
+        """The leading axes of every value read from the fit: ``(chain, draw)``."""
+        posterior = self.inference_data.posterior
+        return posterior.sizes["chain"], posterior.sizes["draw"]
 
     def _spectral_model(self, model) -> tuple[str | None, SpectralModel]:
         """Return ``(name, spectral model)`` for ``model``. ``model`` is the name of a spectral

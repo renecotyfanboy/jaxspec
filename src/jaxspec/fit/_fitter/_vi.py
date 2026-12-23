@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import matplotlib.pyplot as plt
 import numpy as np
 import numpyro
@@ -10,10 +8,8 @@ from jax import random
 from numpyro.infer import SVI, Predictive, Trace_ELBO, init_to_median
 from numpyro.infer.autoguide import AutoMultivariateNormal
 
+from ...result import FitResult
 from ._base import Fitter
-
-if TYPE_CHECKING:
-    from ...result import FitResult
 
 
 def _settled(losses) -> bool:

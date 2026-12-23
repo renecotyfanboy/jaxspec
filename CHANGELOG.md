@@ -66,7 +66,11 @@ make in your code.
 - A response is a `Response(arf, rmf)` (`obs.response`, `load_response`). The effects of an
   instrument are nodes placed before its response: `AreaFactor` (cross-normalisation),
   `AreaTilt` and `EnergyShift`. You give them with `model.add(obs, src, instrument=(...))`.
-  They replace `InstrumentModel`, `GainModel` and `ShiftModel`.
+  They replace `InstrumentModel`, `GainModel` and `ShiftModel`. The pile-up is a node too,
+  between the effective area and the redistribution matrix:
+  `instrument=(arf, Pileup("ACIS_pileup", frame_time=3.2, frac_expo=1.0), rmf)`. It replaces
+  `PileupModel`, and an event piled up above the top of the energy grid is now lost, where
+  0.4 recorded it at the bottom of the grid.
 - Components are Equinox modules instead of Flax NNX modules. A component declares each
   parameter as a field with `param(default)`, and its methods receive the values of the
   parameters as keyword arguments. jaxspec depends on Equinox and treescope instead of Flax.

@@ -396,6 +396,12 @@ The parameters of an effect are named after its node, here `MOS1_area.factor` an
 `MOS1_shift.offset`. If you use the same node in two instruments, its parameters are
 shared. For instance, two twin cameras can share a single `AreaTilt`.
 
+Photon pile-up is an instrument effect too. [`Pileup`][jaxspec.forward.instrument.Pileup]
+applies the model of Davis (2001), as the `pileup` model of XSPEC does. This node needs
+the count rate in each energy bin. You therefore place it between the effective area and
+the redistribution matrix: `instrument=(arf, Pileup(...), rmf)`, with
+`arf, rmf = obs.response`. Each observation needs its own `Pileup` node.
+
 Finally, `model.parameters` lists every parameter of the graph, with its prior or its
 value.
 

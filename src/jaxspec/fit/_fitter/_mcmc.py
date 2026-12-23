@@ -2,17 +2,15 @@ from __future__ import annotations
 
 import math
 
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import jax
 
 from jax import random
 from numpyro.infer import AIES, ESS, MCMC, NUTS
 
+from ...result import FitResult
 from ._base import Fitter
-
-if TYPE_CHECKING:
-    from ...result import FitResult
 
 
 class MCMCFitter(Fitter):

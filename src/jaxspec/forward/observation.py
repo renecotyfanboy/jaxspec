@@ -168,8 +168,7 @@ class Observation(DataNode):
                     f"{path} is a net spectrum (HDUCLAS2 = 'NET') that names no background "
                     "file (BACKFILE): the Poisson likelihood needs its total counts."
                 )
-            read = np.broadcast_to(pha.quality, counts.shape) == 0
-            background = _as_background(bkg, numbers, read)
+            background = _as_background(bkg, numbers, pha.quality == 0)
             counts = counts + background.counts * _ratio(
                 pha, pha.exposure, background, background.exposure
             )

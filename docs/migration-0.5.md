@@ -174,7 +174,6 @@ observations is a single parameter.
 
 ## Not yet in 0.5
 
-- Pile-up.
 - Parameters computed from others (links).
 - The comparisons of every model against XSPEC.
 - Default priors: every free parameter needs one.

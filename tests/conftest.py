@@ -24,7 +24,7 @@ from jaxspec.forward import Model, Observation, load_example_observations
 from jaxspec.graph import DiagonalNode, Param
 from jaxspec.model import Blackbodyrad, Diskbb, Powerlaw, Tbabs
 
-# Not collected: tests deferred past 0.5.0 (live XSPEC comparisons, pile-up).
+# Not collected: tests deferred past 0.5.0 (live XSPEC comparisons).
 collect_ignore = ["_deferred"]
 
 
