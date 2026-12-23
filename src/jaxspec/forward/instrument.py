@@ -178,11 +178,12 @@ class Pileup(Node):
         if len(flows) == 1:
             return dict.fromkeys(flows, recorded)
         whole = jnp.sum(rate, -1, keepdims=True)
+        tiny = _tiny(rate)
 
         def share(x):  # of each bin, or of the whole rate where the bin is empty
-            in_bin = x / jnp.where(rate > 0, rate, 1.0)
-            overall = jnp.sum(x, -1, keepdims=True) / jnp.where(whole > 0, whole, 1.0)
-            return jnp.where(rate > 0, in_bin, overall)
+            in_bin = x / jnp.where(rate > tiny, rate, 1.0)
+            overall = jnp.sum(x, -1, keepdims=True) / jnp.where(whole > tiny, whole, 1.0)
+            return jnp.where(rate > tiny, in_bin, overall)
 
         return {label: share(x) * recorded for label, x in flows.items()}
 
@@ -200,7 +201,7 @@ class Pileup(Node):
         exposed = rate * (psf_frac / self.num_regions / self.frac_expo)
         total = jnp.sum(exposed, -1, keepdims=True)
         # An empty spectrum piles up nothing: this keeps its gradients finite.
-        fft = jnp.fft.rfft(exposed / jnp.where(total > 0, total, 1.0), n=size)
+        fft = jnp.fft.rfft(exposed / jnp.where(total > _tiny(total), total, 1.0), n=size)
 
         piled, factor, power = exposed, 1.0, total  # one photon per frame
         for p in range(2, self.npiled + 1):
@@ -215,6 +216,12 @@ class Pileup(Node):
 
         survival = jnp.exp(-self.frame_time * total / self.g0) * self.num_regions * self.frac_expo
         return piled * survival + rate * jnp.clip(1.0 - psf_frac, min=0)
+
+
+def _tiny(rate) -> float:
+    """The rate under which a bin counts as empty. The gradient of a share of a rate goes as
+    ``1 / rate**2``, which overflows below this rate and gives NaN."""
+    return float(jnp.finfo(rate.dtype).tiny) ** 0.5
 
 
 def _window(grid: EnergyGrid, margin: float) -> int:

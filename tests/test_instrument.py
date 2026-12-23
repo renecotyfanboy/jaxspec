@@ -367,6 +367,21 @@ def test_piled_components_share_the_bins_no_one_reaches():
     np.testing.assert_allclose(parts["a"][65], 0.75 * whole[65], rtol=1e-12)
 
 
+def test_piled_components_have_a_gradient_where_a_bin_is_nearly_empty():
+    """An absorbed bin has a rate that is not zero, but whose square underflows. The shares
+    of the components in such a bin keep the gradient finite: it is that of the whole."""
+    pileup = Pileup("p", frame_time=3.2, frac_expo=1.0)
+    rate = jnp.asarray(AREA * FLUX).at[:5].set(1e-200)
+
+    def recorded(scale, shares):
+        flows = {str(share): scale * share * rate for share in shares}
+        spaces = dict.fromkeys(flows, GRID)
+        return sum(pileup.apply(flows, spaces, alpha=0.5, psf_frac=0.95).values()).sum()
+
+    whole, parts = jax.grad(recorded)(1.0, (1.0,)), jax.grad(recorded)(1.0, (0.3, 0.7))
+    np.testing.assert_allclose(parts, whole, rtol=1e-12)
+
+
 def test_pileup_vanishes_at_low_rates_and_removes_counts_at_high_rates():
     obs = detector()
 
@@ -423,4 +438,6 @@ def test_pileup_of_an_empty_spectrum_is_finite():
         return pileup._recorded(scale * rate, GRID, 0.5, 0.95).sum()
 
     assert recorded(0.0) == 0.0
-    assert np.isfinite(jax.grad(recorded)(0.0))
+    # Without a rate, or with a rate whose square underflows, nothing piles up.
+    for scale in (0.0, 1e-200):
+        np.testing.assert_allclose(jax.grad(recorded)(scale), rate.sum(), rtol=1e-12)
