@@ -215,7 +215,7 @@ class Gabs(MultiplicativeComponent):
     E0: Param = param(1.0)
 
     def g(self, E, *, sigma, E0):
-        """The line profile: a Gaussian of unit integral over E > 0."""
+        """The line profile: a Gaussian of unit integral over $E > 0$."""
         return (
             2
             / (sigma * jnp.sqrt(2 * jnp.pi) * (1 - jsp.erf(-E0 / (sigma * jnp.sqrt(2)))))

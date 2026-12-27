@@ -266,7 +266,7 @@ class MultiplicativeComponent(ModelComponent):
 
 
 class OperatorComponent(ModelComponent):
-    """
+    r"""
     Abstract class for operators.
 
     An operator transforms the flux of the expression written on its right. It is applied
@@ -279,7 +279,7 @@ class OperatorComponent(ModelComponent):
     [`input_grid`][jaxspec.model.abc.OperatorComponent.input_grid] returns the grid on which
     the input flux must be computed to get a correct result on a given grid. This grid is
     wider when the operator moves flux across the bounds of the grid, and it is uniform in
-    ln E when the operator depends on a velocity.
+    $\ln E$ when the operator depends on a velocity.
     """
 
     type = "operator"

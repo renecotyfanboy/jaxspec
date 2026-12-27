@@ -16,12 +16,12 @@ from ..graph.space import Channels, EnergyGrid
 
 
 class ARF(DiagonalNode):
-    """Effective area on an energy grid, which multiplies a flux by the area of each bin.
+    r"""Effective area on an energy grid, which multiplies a flux by the area of each bin.
 
     Parameters:
         grid: The energy bins of the area.
-        area: The effective area, in cm². Leading axes hold one area per observation of a
-            lot, in the shape of the lot.
+        area: The effective area, in $\text{cm}^2$. Leading axes hold one area per observation
+            of a lot, in the shape of the lot.
         name: The name of the node.
     """
 

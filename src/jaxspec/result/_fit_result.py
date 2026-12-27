@@ -79,9 +79,8 @@ class FitResult:
           only, have no $\hat{R}$ and are left out.
         - VI: the loss has stopped moving. Its mean over the last tenth of the steps is
           within 1 of its mean over the previous tenth.
-        - NS: the sampler stopped because it reached a convergence criterion. It did not
-          stop because its budget was spent (`max_samples`, the likelihood evaluations),
-          nor because of a failure.
+        - NS: always true. A run that stops before it converges raises an error instead of
+          returning a result.
 
         When ``inference_data.attrs`` has no ``converged`` entry, the MCMC criterion is used.
         """

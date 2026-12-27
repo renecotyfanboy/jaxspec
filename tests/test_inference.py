@@ -54,10 +54,8 @@ def test_run_ns(observations, n_obs, priors):
         model.add(bkg, nxb)
         model.add(obs, nxb, obs.background_scale(bkg))
 
-    # Aggressive stopping criterion: keep this on par with the MCMC/VI tests.
-    result = NSFitter(model).fit(
-        num_samples=10, num_live_points=50, termination_kwargs={"max_samples": 200}, verbose=False
-    )
+    # The first iteration meets this tolerance: keep this on par with the MCMC/VI tests.
+    result = NSFitter(model).fit(num_samples=10, num_live_points=50, nss_kwargs={"tolerance": 1e10})
     assert_result_smoke(result, model="src")
 
 

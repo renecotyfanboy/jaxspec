@@ -153,8 +153,9 @@ source = Tbabs(nh=0.1) * Tbabs(nh=1.0, redshift=z) * (
 
 The flux of a redshifted source is also divided by $1+z$, because the photons emitted
 during one second at the source are received over $1+z$ seconds. For instance, the `norm`
-of a line is the number of photons per cm² and per second at the source. The observed
-line therefore contains `norm` divided by $1+z$ photons per cm² and per second.
+of a line is the number of photons per $\text{cm}^2$ and per second at the source. The
+observed line therefore contains `norm` divided by $1+z$ photons per $\text{cm}^2$ and per
+second.
 
 The position of a line ([`Gauss`][jaxspec.model.additive.Gauss] or
 [`Lorentz`][jaxspec.model.additive.Lorentz]) can be given as an energy, a wavelength or a
@@ -295,7 +296,7 @@ nodes of the graph that correct the effective area or the energy scale of the in
 - [`AreaFactor`][jaxspec.forward.instrument.AreaFactor] multiplies the effective area by a
   constant.
 - [`AreaTilt`][jaxspec.forward.instrument.AreaTilt] multiplies the effective area by
-  (E / 1 keV)<sup>slope</sup>.
+  $(E / 1\,\mathrm{keV})^{\mathrm{slope}}$.
 - [`EnergyShift`][jaxspec.forward.instrument.EnergyShift] shifts the energy scale.
 
 The instrument of an observation is then given as a tuple, with the effects first and the

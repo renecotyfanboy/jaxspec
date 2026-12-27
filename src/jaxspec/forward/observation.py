@@ -22,7 +22,7 @@ from .response import Response, load_response
 
 
 class Observation(DataNode):
-    """The observed counts of a spectrum, per channel, with their grouping.
+    r"""The observed counts of a spectrum, per channel, with their grouping.
 
     An observation is an output of the graph and one factor of the likelihood
     (`likelihood`). This likelihood is Poisson, or Gaussian when the counts come with errors.
@@ -38,8 +38,8 @@ class Observation(DataNode):
         counts: Counts per channel. Without errors, they are rounded to whole numbers.
         channels: The detector channels of the response.
         exposure: Exposure time, in s.
-        errors: The 1σ error of the counts in each channel. With errors, the likelihood is
-            Gaussian, as needed for a spectrum that is not counts, such as a pulsed or a net
+        errors: The $1\sigma$ error of the counts in each channel. With errors, the likelihood
+            is Gaussian, as needed for a spectrum that is not counts, such as a pulsed or a net
             spectrum. The errors of a group add in quadrature. Without errors, the
             likelihood is Poisson.
         grouping: A ``(n_groups, n_channels)`` matrix with one group per row, or the
@@ -118,7 +118,7 @@ class Observation(DataNode):
         likelihood: Literal["poisson", "gaussian"] = "poisson",
         name: str = "obs",
     ) -> Observation:
-        """Read an observation from a PHA file. By default, the response is read from the
+        r"""Read an observation from a PHA file. By default, the response is read from the
         files named in the header of this file.
 
         Parameters:
@@ -135,8 +135,8 @@ class Observation(DataNode):
             band: Energy band ``(e_min, e_max)`` in keV.
             likelihood: ``"poisson"`` for counts, or ``"gaussian"`` for a spectrum that is
                 not counts, such as a pulsed spectrum. With ``"gaussian"``, the ``STAT_ERR``
-                column of the file gives the 1σ error of each channel, and a net spectrum is
-                fitted as it is.
+                column of the file gives the $1\sigma$ error of each channel, and a net spectrum
+                is fitted as it is.
             name: The name of the observation.
         """
         if likelihood not in ("poisson", "gaussian"):
@@ -216,8 +216,8 @@ class Observation(DataNode):
 
     @property
     def grouped_errors(self) -> np.ndarray | None:
-        """The 1σ error of each kept group, which is the sum in quadrature of the errors of
-        its channels. It is None for a Poisson likelihood."""
+        r"""The $1\sigma$ error of each kept group, which is the sum in quadrature of the errors
+        of its channels. It is None for a Poisson likelihood."""
         if self.errors is None:
             return None
         return np.sqrt(self.grouping.sparse @ np.square(self.errors))
@@ -288,11 +288,11 @@ class Observation(DataNode):
         return _factor_node(f"{background.name}_to_{self.name}", ratio, self.channels)
 
     def counts_scale(self, background: Observation) -> DiagonalNode:
-        """The node that turns the expected counts of ``background`` into expected counts in
+        r"""The node that turns the expected counts of ``background`` into expected counts in
         this observation. ``background`` must be grouped like this observation. The factor
-        is the ratio of their exposure × AREASCAL × BACKSCAL. It has one value per group, or
-        it is a single number when it is the same in every group. A group whose channels
-        have different ratios is refused."""
+        is the ratio of their exposure $\times$ AREASCAL $\times$ BACKSCAL. It has one value per
+        group, or it is a single number when it is the same in every group. A group whose
+        channels have different ratios is refused."""
         if background.grouping.key() != self.grouping.key():  # a channel less counts less
             raise ValueError(
                 f"{background.name} is not grouped like {self.name}: read it with "

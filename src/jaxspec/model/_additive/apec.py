@@ -385,8 +385,8 @@ class APEC(AdditiveComponent):
           that can reach it are computed: give the band of the data, a fit on a Resolve grid
           runs about 20 times faster. The flux outside this band is unavailable
         * `k_window` : number of nearby output bins receiving each line. ``"auto"`` (default)
-          sizes it from the energy grid, for kT ≤ 15 keV and v ≤ 500 km/s. Pass an integer
-          for broader lines
+          sizes it from the energy grid, for $kT \leq 15$ keV and $v \leq 500$ km/s. Pass an
+          integer for broader lines
         * `line_chunks` : static line batch count. ``None`` selects it automatically
         * `z_max` : largest redshift covered by ``energy_band``
 

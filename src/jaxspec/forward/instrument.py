@@ -58,8 +58,9 @@ class AreaTilt(Node):
 
 
 class EnergyShift(Node):
-    """A constant shift of the energy scale, applied at all energies. The energy bin
-    ``[E_low, E_high]`` receives the flux of ``[E_low + offset, E_high + offset]``.
+    r"""A constant shift of the energy scale, applied at all energies. The energy bin
+    $[E_\min, E_\max]$ receives the flux of
+    $[E_\min + \mathrm{offset}, E_\max + \mathrm{offset}]$.
 
     The flux is computed up to ``margin`` keV beyond the grid on both sides, because this
     flux can move into the grid. The flux is assumed to be spread evenly across each bin. As
@@ -67,15 +68,15 @@ class EnergyShift(Node):
     bins. To move such a feature finely, give the source a finer grid before the instrument,
     with a node that has its own grid.
 
-    The offset must stay within ``margin``: ``|offset| <= margin`` over the whole support of
-    its prior. Beyond the margin, the flux that comes from outside the computed grid is
-    missing, and a moved bin may cover more bins than planned.
+    The offset must stay within ``margin``: $|\mathrm{offset}| \leq \mathrm{margin}$ over the
+    whole support of its prior. Beyond the margin, the flux that comes from outside the computed
+    grid is missing, and a moved bin may cover more bins than planned.
 
     Each bin sums the flux of the bins that it can cover once it is moved. Their number is
     at most the ratio of the width of the bin to the width of the narrowest bin within
-    ``margin`` of it, plus two. The cost is O(n x window). The window is a few bins on a
-    smooth grid. It is larger across a jump of bin widths, or with a margin that reaches
-    much narrower bins.
+    ``margin`` of it, plus two. The cost is $O(n \times \mathrm{window})$. The window is a few
+    bins on a smooth grid. It is larger across a jump of bin widths, or with a margin that
+    reaches much narrower bins.
 
     Parameters:
         name: The name of the node, e.g. ``"MOS1_shift"``.
@@ -107,7 +108,7 @@ class EnergyShift(Node):
 
 
 class Pileup(Node):
-    """Photon pile-up in a CCD frame
+    r"""Photon pile-up in a CCD frame
     ([Davis 2001](https://iopscience.iop.org/article/10.1086/323488/pdf)), as the
     [`pileup`](https://heasarc.gsfc.nasa.gov/docs/software/xspec/manual/XSmodelPileup.html)
     model of XSPEC. The photons that reach the same region of the detector within one frame
@@ -130,14 +131,14 @@ class Pileup(Node):
 
     Parameters:
         name: The name of the node, e.g. ``"ACIS_pileup"``.
-        alpha: The grade migration: an event of ``p`` piled photons keeps a good grade with
-            a probability ``alpha ** (p - 1)``. A distribution (free), a number (fixed) or a
+        alpha: The grade migration: an event of $p$ piled photons keeps a good grade with
+            a probability $\alpha^{p-1}$. A distribution (free), a number (fixed) or a
             `Param` (shared).
         psf_frac: The fraction of the counts of the source that can pile up. A distribution
             (free), a number (fixed) or a `Param` (shared).
         frame_time: The frame time of the CCD, in s (the ``EXPTIME`` keyword).
         frac_expo: The fraction of each frame during which the source is exposed, in
-            ``(0, 1]`` (the ``FRACEXPO`` keyword).
+            $(0, 1]$ (the ``FRACEXPO`` keyword).
         num_regions: The number of regions over which the piled counts are spread, 1 for a
             point source.
         g0: The grade correction for single photons.

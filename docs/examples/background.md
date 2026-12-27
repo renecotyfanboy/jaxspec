@@ -126,10 +126,10 @@ the third argument of `add_background`. The expected background counts in each g
 become free parameters with this prior, and they are fitted to the observed background
 together with the source model.
 
-You have to choose this prior. For instance, an exponential distribution whose mean is the
-measured counts + 1 is a weakly informative choice. You can also use a broad prior shared
-by every group, such as `dist.LogUniform(1e-2, 1e3)`, which does not use the measured
-counts at all.
+You have to choose this prior. For instance, an exponential distribution of mean $N + 1$,
+where $N$ is the measured counts of the group, is a weakly informative choice. You can also
+use a broad prior shared by every group, such as `dist.LogUniform(1e-2, 1e3)`, which does
+not use the measured counts at all.
 
 ```python
 import numpyro.distributions as dist

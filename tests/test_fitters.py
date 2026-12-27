@@ -11,16 +11,16 @@ import pytest
 
 from conftest import joint_model, source_model
 from helpers import no_captured_constants
+from jax.scipy.special import logsumexp
 from numpyro.infer import Predictive, log_likelihood
 from numpyro.infer.autoguide import AutoLaplaceApproximation
 from numpyro.optim import Adam
 
 from jaxspec.fit import MCMCFitter, NSFitter, VIFitter
-from jaxspec.fit._fitter._ns import _converged
 from jaxspec.fit._fitter._vi import _settled
 from jaxspec.forward import Model
 from jaxspec.graph import DiagonalNode, Param
-from jaxspec.model.additive import Powerlaw
+from jaxspec.model.additive import Band, Powerlaw
 from jaxspec.model.multiplicative import Tbabs
 
 FREE = {
@@ -218,16 +218,33 @@ def test_laplace_posterior_has_the_fitted_covariance(observations):
 
 
 @pytest.mark.slow
-def test_nested_sampling_keeps_dotted_names(observations):
-    """jaxns needs identifiers: sites are renamed for the run and back afterwards."""
-    pytest.importorskip("jaxns")
-    result = NSFitter(joint_model(observations[:1])).fit(
-        num_samples=10, num_live_points=50, termination_kwargs={"max_samples": 200}, verbose=False
-    )
+def test_nested_sampling_gives_the_evidence_of_a_grid(observations):
+    """The evidence is the mean of the likelihood over the prior, here taken on a grid. The
+    model is NaN where alpha1 < alpha2, a likelihood of zero that costs 1.3 in log-evidence."""
+    alpha1, alpha2 = "src.band_1.alpha1", "src.band_1.alpha2"
+    band = Band(alpha1=dist.Uniform(-2.5, -1.5), alpha2=dist.Uniform(-3, 1), Ec=100.0, norm=5.5e-8)
+    model = joint_model(observations[:1], (Tbabs(nh=0.19) * band).named("src"))
+    with no_captured_constants():
+        result = NSFitter(model).fit(num_live_points=500)
 
-    assert set(result.inference_data.posterior.data_vars) == FREE
-    assert np.isfinite(result.inference_data.attrs["log_Z_mean"])
-    assert not result.converged  # stopped by max_samples
+    grid = [
+        low + width * (np.arange(n) + 0.5) / n for low, width, n in ((-2.5, 1, 400), (-3, 4, 100))
+    ]
+    points = [x.ravel() for x in np.meshgrid(*grid)]
+    likelihood = jax.vmap(lambda a, b: model.log_likelihood({alpha1: a, alpha2: b}))(*points)
+    evidence = logsumexp(likelihood) - np.log(likelihood.size)
+    attrs = result.inference_data.attrs
+    assert abs(attrs["log_Z_mean"] - evidence) < 4 * attrs["log_Z_uncert"] < 0.8
+    posterior = result.inference_data.posterior
+    assert set(posterior.data_vars) == {alpha1, alpha2}
+    assert (posterior[alpha1] > posterior[alpha2]).all()
+    assert result.converged
+
+
+def test_nested_sampling_stopped_before_it_converges_has_no_result(observations):
+    fitter = NSFitter(joint_model(observations[:1]))
+    with pytest.raises(RuntimeError, match="after 1 iterations without converging"):
+        fitter.fit(num_live_points=20, nss_kwargs={"max_iterations": 1})
 
 
 def test_vi_converges_once_its_loss_no_longer_moves():
@@ -236,15 +253,6 @@ def test_vi_converges_once_its_loss_no_longer_moves():
     assert _settled(100 + noise)
     assert not _settled(np.linspace(200, 100, 1000) + noise)
     assert not _settled(np.full(1000, np.nan))
-
-
-def test_nested_sampling_converges_on_a_criterion_not_on_its_budget():
-    small_remaining_evidence, max_samples, plateau = 1 << 2, 1 << 0, 1 << 7
-
-    assert _converged(small_remaining_evidence)
-    assert _converged(small_remaining_evidence | max_samples)
-    assert not _converged(max_samples)
-    assert not _converged(small_remaining_evidence | plateau)
 
 
 def test_an_own_numpyro_model(observations):

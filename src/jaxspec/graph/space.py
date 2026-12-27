@@ -158,9 +158,9 @@ class EnergyGrid:
 
 
 class LogGrid(EnergyGrid):
-    """A grid of `n` bins that are uniform in ln E. The edges of the bins are
-    ``exp(k * step)`` keV, starting from ``k = first``. Two grids with the same step
-    therefore share their edges."""
+    r"""A grid of `n` bins that are uniform in $\ln E$. The edges of the bins are
+    $\exp(k \times \mathrm{step})$ keV, starting from $k = \mathrm{first}$. Two grids with the
+    same step therefore share their edges."""
 
     def __init__(self, step: float, first: int, n: int):
         edges = np.exp(step * np.arange(first, first + n + 1))
@@ -183,11 +183,11 @@ class GridCache(weakref.WeakKeyDictionary):
 
 
 def log_grid(grid: EnergyGrid, low: float, high: float, oversample: int = 1) -> LogGrid:
-    """The grid, uniform in ln E, on which an operator works. The operator moves photons by
-    `low` to `high` in ln E, and its result is needed on `grid`.
+    r"""The grid, uniform in $\ln E$, on which an operator works. The operator moves photons by
+    `low` to `high` in $\ln E$, and its result is needed on `grid`.
 
     The step of the returned grid is the step of `grid` when `grid` is a `LogGrid`.
-    Otherwise, it is the width in ln E of the narrowest bin of `grid`, divided by
+    Otherwise, it is the width in $\ln E$ of the narrowest bin of `grid`, divided by
     `oversample`. The returned grid covers `grid` widened by `low` and `high`, plus one bin
     on each side. Its number of bins is chosen so that the FFT is fast.
     """

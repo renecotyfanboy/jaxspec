@@ -162,8 +162,8 @@ observations is a single parameter.
 7. **Models that give other numbers than 0.4.** Every additive and multiplicative
    component takes a `redshift` argument, which follows the convention of XSPEC:
    `Zgauss`, `zTbabs` and `Zedge` become `Gauss(redshift=z)`, `Tbabs(redshift=z)` and
-   `Edge(redshift=z)`. A redshifted line contains `norm / (1 + z)` photons, instead of
-   `norm / (1 + z)**2` in 0.4. The
+   `Edge(redshift=z)`. A redshifted line contains $\text{norm}/(1+z)$ photons, instead of
+   $\text{norm}/(1+z)^2$ in 0.4. The
    [changelog](https://github.com/renecotyfanboy/jaxspec/blob/main/CHANGELOG.md) lists
    the other models whose numbers changed.
 8. **Data.** jaxspec reads a `RATE` column and a NET spectrum. A spectrum that is not made
@@ -171,6 +171,9 @@ observations is a single parameter.
    `Observation.from_file(path, likelihood="gaussian")`. A file that departs from the OGIP
    standards but can still be read raises an
    [`OGIPWarning`][jaxspec.data.ogip.OGIPWarning], which says what was assumed.
+9. **Nested sampling.** [`NSFitter`][jaxspec.fit.NSFitter] uses `blackjax`, through `blackro`,
+   instead of `jaxns`. Install it with `pip install blackro`. The options of the sampler are
+   given with `nss_kwargs`, which replaces `termination_kwargs` and `constructor_kwargs`.
 
 ## Not yet in 0.5
 

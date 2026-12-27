@@ -33,12 +33,12 @@ def plot_counts(
     grouping: int | None = None,
     **kwargs: Any,
 ) -> Axes:
-    """Plot the observed counts of an observation against energy.
+    r"""Plot the observed counts of an observation against energy.
 
-    Each group is drawn as a point that spans its energies. The error bar is the 1σ interval
-    of a Poisson mean given the counts of the group, or ± the errors of the group for an
-    observation with errors. With ``step=True``, the groups are drawn as a step line, which
-    is clearer for spectra of thousands of channels.
+    Each group is drawn as a point that spans its energies. The error bar is the $1\sigma$
+    interval of a Poisson mean given the counts of the group, or $\pm$ the errors of the group
+    for an observation with errors. With ``step=True``, the groups are drawn as a step line,
+    which is clearer for spectra of thousands of channels.
 
     Parameters:
         observation: The observation.
@@ -81,11 +81,11 @@ def plot_model(
     grouping: int | None = None,
     **kwargs: Any,
 ) -> Axes:
-    """Plot the counts of a model on the groups of an observation.
+    r"""Plot the counts of a model on the groups of an observation.
 
     A single spectrum is drawn as a step line. Several draws of spectra, such as the
     posterior predictive counts of the observation (``result.predictive.of(obs)``), are
-    drawn as their mean and the bands that contain 1, ..., ``n_sigmas`` σ of the draws.
+    drawn as their mean and the bands that contain 1, ..., ``n_sigmas`` $\sigma$ of the draws.
     Every leading axis is read as draws. Give the counts of this observation only, and not
     the counts of its whole lot.
 
@@ -144,7 +144,7 @@ def plot_residuals(
     predicted draw is 0, $\sigma^2$ is the variance of a single 1 among the draws, so that
     the counts observed in this group are still shown. For an observation with errors
     (a Gaussian likelihood), $\mu$ is the mean of the model and $\sigma$ is the error of the
-    data, as in XSPEC's ``delchi``. The error bars are the 1σ interval of the observed
+    data, as in XSPEC's ``delchi``. The error bars are the $1\sigma$ interval of the observed
     counts, transformed in the same way.
 
     Parameters:
