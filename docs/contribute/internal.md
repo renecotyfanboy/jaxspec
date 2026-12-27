@@ -60,7 +60,7 @@ redistribution matrix work on their energy grid, and the grouping works on the c
 the detector. A component or a factor has no space of its own: it uses the space of the
 next node in the path. As a result, a source is integrated directly on the energy grid of
 the response, without any conversion. An operator can require its own grid, for instance a
-grid wider than the grid of the next node, or a grid uniform in ln E for a velocity
+grid wider than the grid of the next node, or a grid uniform in $\ln E$ for a velocity
 broadening. When the output grid of a node differs from the input grid of the next node,
 the flux is reprojected from one grid to the other. `model.plan()` lists the grid of each
 source and the reprojections.

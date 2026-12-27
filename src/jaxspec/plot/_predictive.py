@@ -156,8 +156,8 @@ def plot_ppc(
 
     The model curve is the mean of the posterior predictive counts, which are the counts
     that the fitted model predicts with the noise of its likelihood. The bands around it
-    contain 1, ..., ``n_sigmas`` σ of these counts. The components and the background show
-    the posterior of their expected counts, without the noise. The axes go down far enough
+    contain 1, ..., ``n_sigmas`` $\sigma$ of these counts. The components and the background
+    show the posterior of their expected counts, without the noise. The axes go down far enough
     to show each of them down to a hundredth of its peak, but no lower than four decades
     under the top of the model. As a result, a part that vanishes, such as the wings of a
     line, does not flatten the spectrum. The panel under the spectrum shows the residuals of

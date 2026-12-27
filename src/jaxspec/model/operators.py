@@ -132,11 +132,11 @@ class LogConvolution(OperatorComponent):
 class Vbroad(LogConvolution):
     r"""Velocity broadening.
 
-    The operator moves each photon in ln E by v / c, where the velocity v follows a Gaussian
-    of dispersion `sigma`.
+    The operator moves each photon in $\ln E$ by $v / c$, where the velocity $v$ follows a
+    Gaussian of dispersion $\sigma$.
 
-    The velocities beyond ±`v_max` are cut. Keep `v_max` above five times the largest sigma,
-    otherwise the kernel loses flux.
+    The velocities beyond $\pm v_\max$ (`v_max`) are cut. Keep $v_\max$ above five times the
+    largest $\sigma$, otherwise the kernel loses flux.
 
     !!! abstract "Parameters"
         * $\sigma$ (`sigma`) $\left[\mathrm{km/s}\right]$ : Velocity dispersion
@@ -155,12 +155,12 @@ class Vbroad(LogConvolution):
 class Zashift(LogConvolution):
     r"""A redshift, as the zashift model of XSPEC.
 
-    The operator divides the energy of each photon by 1 + z. It also divides the flux by
-    1 + z, because the photons emitted during one second at the source are received over
-    1 + z seconds. `Zashift` gives for a whole expression the result that the `redshift`
+    The operator divides the energy of each photon by $1 + z$. It also divides the flux by
+    $1 + z$, because the photons emitted during one second at the source are received over
+    $1 + z$ seconds. `Zashift` gives for a whole expression the result that the `redshift`
     argument gives for a single component.
 
-    The redshift z must stay between 1 / (1 + `z_max`) - 1 and `z_max`.
+    The redshift $z$ must stay between $1 / (1 + z_\max) - 1$ and $z_\max$ (`z_max`).
 
     !!! abstract "Parameters"
         * $z$ (`z`) $\left[\text{dimensionless}\right]$ : Redshift

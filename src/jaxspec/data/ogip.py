@@ -580,7 +580,7 @@ class OGIP_PHA:
 
 
 class OGIP_ARF:
-    """An effective area, as stored in an OGIP ARF file: the area of the instrument in each
+    r"""An effective area, as stored in an OGIP ARF file: the area of the instrument in each
     bin of photon energy.
 
     [`from_file`][jaxspec.data.ogip.OGIP_ARF.from_file] reads a file.
@@ -590,7 +590,7 @@ class OGIP_ARF:
     Attributes:
         energ_lo (np.ndarray): Lower bound of each energy bin, in keV (``ENERG_LO``).
         energ_hi (np.ndarray): Upper bound of each energy bin, in keV (``ENERG_HI``).
-        specresp (np.ndarray): Effective area of each bin, in cm² (``SPECRESP``).
+        specresp (np.ndarray): Effective area of each bin, in $\text{cm}^2$ (``SPECRESP``).
 
     !!! info "References"
         * [The Calibration Requirements for Spectral Analysis (Definition of RMF and ARF file formats)](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/docs/memos/cal_gen_92_002/cal_gen_92_002.html)
@@ -598,12 +598,12 @@ class OGIP_ARF:
     """
 
     def __init__(self, energ_lo: ArrayLike, energ_hi: ArrayLike, specresp: ArrayLike):
-        """Build an effective area from its columns.
+        r"""Build an effective area from its columns.
 
         Parameters:
             energ_lo: Lower bound of each energy bin, in keV, unless it carries a unit.
             energ_hi: Upper bound of each energy bin, in keV, unless it carries a unit.
-            specresp: Effective area of each bin, in cm², unless it carries a unit.
+            specresp: Effective area of each bin, in $\text{cm}^2$, unless it carries a unit.
 
         Raises:
             ValueError: When a column carries a unit that is not a unit of energy, or not a
@@ -645,7 +645,7 @@ class OGIP_ARF:
 
 
 class OGIP_RMF:
-    """A redistribution matrix, as stored in an OGIP RMF (or RSP) file. For each bin of photon
+    r"""A redistribution matrix, as stored in an OGIP RMF (or RSP) file. For each bin of photon
     energy, the matrix gives the probability that a photon is recorded in each channel of
     the detector.
 
@@ -663,7 +663,7 @@ class OGIP_RMF:
         e_max (np.ndarray): Upper energy bound of each channel, in keV.
         sparse_matrix (scipy.sparse.csr_array): The matrix, of shape
             ``(n_channels, n_energies)``. Its values are kept as they are read (float32 for
-            most files). A matrix in units of area is converted to cm².
+            most files). A matrix in units of area is converted to $\text{cm}^2$.
         includes_area (bool): Whether the matrix includes the effective area (an RSP). This
             is the case with ``HDUCLAS3 = 'FULL'``, or for a matrix in units of area.
 
@@ -688,7 +688,7 @@ class OGIP_RMF:
         first_channel: int | None = None,
         source: str | os.PathLike = "The response",
     ):
-        """Build a matrix from the columns of its MATRIX and EBOUNDS extensions. The matrix is
+        r"""Build a matrix from the columns of its MATRIX and EBOUNDS extensions. The matrix is
         given in the compressed form in which OGIP stores it. The energies are in keV, unless
         they carry a unit.
 
@@ -699,7 +699,7 @@ class OGIP_RMF:
             f_chan: The ``F_CHAN`` column: the first channel of each group.
             n_chan: The ``N_CHAN`` column: the number of channels of each group.
             matrix: The ``MATRIX`` column: the values of the channels of the groups, in
-                order. A matrix in units of area is converted to cm².
+                order. A matrix in units of area is converted to $\text{cm}^2$.
             channel: The ``CHANNEL`` column of EBOUNDS.
             e_min: The ``E_MIN`` column of EBOUNDS.
             e_max: The ``E_MAX`` column of EBOUNDS.

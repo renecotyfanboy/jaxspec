@@ -104,13 +104,13 @@ Other rules:
   `QUALITY` is not read. If its `BACKSCAL` is 0 on a channel that its source uses, this
   value is replaced by 1 with a warning. The same applies to `AREASCAL`, which XSPEC
   leaves at 0.
-- The counts are read from the `COUNTS` column, or computed as `RATE × EXPOSURE`. With a
-  Poisson likelihood, which is the default, the counts are rounded to whole numbers. In
-  this case, a NET spectrum is rebuilt from its background file, which must be named in
+- The counts are read from the `COUNTS` column, or computed as `RATE` $\times$ `EXPOSURE`.
+  With a Poisson likelihood, which is the default, the counts are rounded to whole numbers.
+  In this case, a NET spectrum is rebuilt from its background file, which must be named in
   its header.
 - The likelihood is chosen when the file is loaded, with the `likelihood` argument, and
-  `POISSERR` is not read. With a Gaussian likelihood, `STAT_ERR` gives the 1σ error of
-  each channel, in the unit of the data. The errors of the channels of a group are added
+  `POISSERR` is not read. With a Gaussian likelihood, `STAT_ERR` gives the $1\sigma$ error
+  of each channel, in the unit of the data. The errors of the channels of a group are added
   in quadrature, as in XSPEC. A group whose error is zero contains no measurement and is
   left out. With this likelihood, a NET spectrum is fitted as it is.
 - `AREASCAL` and the exposure time multiply every contribution to an observation. They
@@ -156,11 +156,12 @@ Other rules:
   read this way. A keyword has no `TLMIN`, so a channel number given by a keyword is read
   with the numbering of `EBOUNDS`. XSPEC does not read these keywords, and Sherpa refuses
   the file.
-- The energies are in keV and the areas are in cm², which are the units recommended by
-  OGIP. A column whose `TUNIT` gives another unit (eV, m²) is converted. A column without
-  unit is assumed to be in the OGIP unit. A column with an incompatible unit is refused,
-  and the error names this column. XSPEC and Sherpa do not read the units: they take
-  energies in eV as keV, and areas in m² as cm².
+- The energies are in keV and the areas are in $\text{cm}^2$, which are the units
+  recommended by OGIP. A column whose `TUNIT` gives another unit (eV, $\text{m}^2$) is
+  converted. A column without unit is assumed to be in the OGIP unit. A column with an
+  incompatible unit is refused, and the error names this column. XSPEC and Sherpa do not
+  read the units: they take energies in eV as keV, and areas in $\text{m}^2$ as
+  $\text{cm}^2$.
 - Only the first `N_GRP` groups of a row are read. The padding of fixed-width columns is
   therefore ignored, and nothing is read from a row with `N_GRP = 0`. Scalar columns and
   variable-length columns are read in the same way. The elements equal to zero are
@@ -173,9 +174,9 @@ Other rules:
   returns one response per matrix. XSPEC sums all the matrices unless you ask for a
   single one (*sources*).
 - A complete response (RSP) includes the area. Such a file has `HDUCLAS3 = 'FULL'`, or a
-  `MATRIX` column in units of area, which is converted to cm². XSPEC still applies an ARF
-  on top of it. A file without unit and without class is read as an RMF when an ARF is
-  given, and as an RSP otherwise.
+  `MATRIX` column in units of area, which is converted to $\text{cm}^2$. XSPEC still
+  applies an ARF on top of it. A file without unit and without class is read as an RMF when
+  an ARF is given, and as an RSP otherwise.
 - The energy bounds of the channels are read in the order of the channels. This order
   does not always increase with energy, since gratings number their channels by
   wavelength.
@@ -189,8 +190,8 @@ Other rules:
 | One area, or one per row (type II) | holds several | refuses it | reads the one asked for (*sources*) | fails |
 
 `load_response` compares the bins of the ARF with the bins of the RMF, with a relative
-tolerance of 1e-6. `load_responses` compares them with the bins of the first matrix. The
-ARF is kept on these bins for the other matrices too, and the graph reprojects the flux
+tolerance of $10^{-6}$. `load_responses` compares them with the bins of the first matrix.
+The ARF is kept on these bins for the other matrices too, and the graph reprojects the flux
 onto the bins of each matrix.
 
 ## Where a conforming file reads differently in XSPEC

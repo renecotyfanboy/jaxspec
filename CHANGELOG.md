@@ -91,7 +91,7 @@ make in your code.
   the same groups and variables as before.
 - `FitResult` moves to `jaxspec.result`, and the plots move to `jaxspec.plot`.
   `FitResult.c_stat` becomes `FitResult.statistic`, which gives the C-statistic for counts
-  and the χ² for a spectrum with errors.
+  and the $\chi^2$ for a spectrum with errors.
 - `FitResult.flux(e_min, e_max, unit)` replaces `photon_flux` and `energy_flux`.
   `FitResult.luminosity` takes a band in the source frame, as the `lumin` command of XSPEC,
   and `frame="observer"` integrates the band as given. A `distance` is the luminosity
@@ -107,11 +107,11 @@ make in your code.
   `inference_data.attrs`, `num_iterations` replaces `H_mean`, `total_num_samples` and
   `total_num_likelihood_evaluations`. The fit of the pn spectrum of NGC 7793 ULX-4 with five
   free parameters takes 40 s instead of 150 s on a laptop.
-- `FitResult.converged` uses the criterion of each fitter: R̂ for MCMC and a flat loss for VI.
-  A nested sampling run that stops before it converges raises an error.
+- `FitResult.converged` uses the criterion of each fitter: $\hat{R}$ for MCMC and a flat
+  loss for VI. A nested sampling run that stops before it converges raises an error.
 - `FitResult.plot_ppc`: `plot_components` and `plot_background` become `components` and
   `background`, and the style arguments are removed: set them on the returned figures. The y
-  axis shows counts per second and per keV by default. The residuals are in σ of the
+  axis shows counts per second and per keV by default. The residuals are in $\sigma$ of the
   posterior predictive counts, or a ratio. The plots no longer call `plt.show()`.
 - `fakeit(model, values)` replaces `fakeit_for_multiple_parameters`.
 - `DataPHA`, `DataARF` and `DataRMF` become `OGIP_PHA`, `OGIP_ARF` and `OGIP_RMF`. The
@@ -122,9 +122,9 @@ make in your code.
       for a constant factor of 1 on a bin from 1 to 2 keV, so every absorbed flux changes
       slightly.
     - `Edge` follows the formula of XSPEC.
-    - Lines are integrated exactly in each bin, and `Lorentz` is normalised over E > 0, as
-      `Gauss`. A redshifted line contains `norm / (1 + z)` photons, as the `zgauss` of XSPEC
-      12.14.1, instead of `norm / (1 + z)**2`.
+    - Lines are integrated exactly in each bin, and `Lorentz` is normalised over $E \gt 0$,
+      as `Gauss`. A redshifted line contains $\text{norm}/(1+z)$ photons, as the `zgauss`
+      of XSPEC 12.14.1, instead of $\text{norm}/(1+z)^2$.
     - `Phabs` and `Wabs` extrapolate their cross-sections outside 0.1–20 keV, as `Tbabs`
       does.
     - `NSatmos` interpolates its table as XSPEC does. 0.4 differed by up to 8 %.
@@ -139,8 +139,9 @@ make in your code.
 - `sampler="aies"` and `sampler="ess"` run without `num_chains`.
 - `VIFitter`: a Laplace guide keeps its covariance instead of collapsing onto the maximum a
   posteriori, and the default guide starts at the median of the priors.
-- `plot_ppc`: the residuals in σ were half their size, and the error bars of the data were
-  √2 too large. `min_counts` and `grouping` no longer merge groups across a gap.
+- `plot_ppc`: the residuals in $\sigma$ were half their size, and the error bars of the
+  data were $\sqrt{2}$ too large. `min_counts` and `grouping` no longer merge groups across
+  a gap.
 - A table model cropped by `energy_band` to less than the energy grid of the response raises
   an error, instead of leaving the bins outside unabsorbed or empty.
 - `APEC` in single precision no longer loses the continuum far above its peak.
@@ -181,9 +182,9 @@ make in your code.
 - The OGIP readers check their inputs (#296). They refuse masked values, fractional or
   negative counts, a non-positive exposure, invalid energy bins, and negative or non-finite
   areas and matrix elements. A `RATE` column must give whole counts. Energies in eV, areas
-  in m² and exposures in other units than seconds are converted. NET spectra are refused:
-  give the TOTAL and BKG spectra instead. 0.4.0 rebuilt the total counts of a NET spectrum
-  and truncated them.
+  in $\text{m}^2$ and exposures in other units than seconds are converted. NET spectra are
+  refused: give the TOTAL and BKG spectra instead. 0.4.0 rebuilt the total counts of a NET
+  spectrum and truncated them.
 - Channels are matched by their numbers (#296): the channels of a spectrum with those of
   `EBOUNDS`, and the channels of the groups of an RMF with those of `EBOUNDS` too. An RMF
   row reads only its `N_GRP` groups, and a channel absent from `EBOUNDS` raises an error.
@@ -242,7 +243,7 @@ edits. The migration notes below cover the changes you are most likely to hit.
 | `SpectralModelBackground(model, prior_distributions)` | `SpectralModelBackground(model)` + `background.*` prior keys |
 | `idata.posterior["mod/~/powerlaw_1_alpha"]` | `idata.posterior["spectrum.powerlaw_1.alpha"]` |
 | `idata.posterior_predictive["obs/~/PN"]` | `idata.posterior_predictive["observed.PN"]` |
-| `Diskbb().norm` = $\cos i\,(r_{\rm in}/d)^2$ | `Diskbb().norm` = photon flux over `flux_band` (0.5–10 keV by default); the XSPEC value is the derived site `norm_xspec` |
+| `Diskbb().norm` = $\cos i~(r_{\rm in}/d)^2$ | `Diskbb().norm` = photon flux over `flux_band` (0.5–10 keV by default); the XSPEC value is the derived site `norm_xspec` |
 
 A missing prior is now a hard error rather than a silent fall back to the parameter
 default, so an incomplete migration fails loudly instead of quietly fitting the wrong
@@ -312,13 +313,13 @@ model.
   table of the $p = 0.75$ disk shape (about twice as fast as the quadrature inside a full
   fit), `Diskpbb` integrates by tanh-sinh quadrature with an exact derivative in `p`, and
   both stay finite for cold disks and extreme normalizations. They publish `norm_xspec`,
-  the XSPEC normalization $\cos i\,(r_{\rm in}/d)^2$ that their band-flux `norm` replaces
+  the XSPEC normalization $\cos i~(r_{\rm in}/d)^2$ that their band-flux `norm` replaces
   (see *Breaking — models*), so the apparent inner disk radius stays directly readable
   from the posterior.
 - `APEC` in `jaxspec.model.additive`: the whole XSPEC APEC family (`apec`, `bapec`,
   `vapec`, `bvapec`, `vvapec`, `bvvapec`) as one component, selected via
   `broadening` and `abundances`, evaluating an AtomDB v3.1.3 table (0.1–15 keV,
-  kT ∈ [0.08, 38.5] keV) with exact per-bin erf line integrals and an FFT-broadened
+  $kT \in [0.08, 38.5]$ keV) with exact per-bin erf line integrals and an FFT-broadened
   continuum (XSPEC `APECTHERMAL yes` / `APECBROADPSEUDO yes` conventions). Validated
   live against XSPEC to ~0.01% median / 0.2% p99 on flux-carrying bins; fully
   differentiable and vmappable. `energy_band=(e_min, e_max)` restricts the table for
@@ -445,14 +446,14 @@ model.
 - **`zTbabs` now defaults to `z = 0.0`** (was `1.0`), matching XSPEC's `zTBabs` and every
   other redshift parameter in the library. `zTbabs() * Powerlaw()` previously differed
   from `Tbabs() * Powerlaw()` out of the box by a factor-of-two energy shift.
-- **`Diskbb.norm` changed meaning.** It was XSPEC's $\cos i\,(r_{\rm in}/d)^2$; it is now
-  the unabsorbed photon flux of the disk, in photons cm⁻² s⁻¹, over `flux_band` — a new
-  constructor argument defaulting to 0.5–10 keV. `Diskpbb` follows the same convention.
-  Priors written for the XSPEC normalization must be rescaled. The band flux is a much
-  less degenerate coordinate than the XSPEC norm — its posterior correlation with
-  $T_{\rm in}$ drops from ≈ −1 to ≈ −0.4 in a typical XMM band, for roughly three times
-  the effective samples per second — which is why the convention changed. The XSPEC value
-  is still recorded per draw as the derived site `norm_xspec`.
+- **`Diskbb.norm` changed meaning.** It was XSPEC's $\cos i~(r_{\rm in}/d)^2$; it is now
+  the unabsorbed photon flux of the disk, in $\mathrm{photons~cm^{-2}~s^{-1}}$, over
+  `flux_band` — a new constructor argument defaulting to 0.5–10 keV. `Diskpbb` follows the
+  same convention. Priors written for the XSPEC normalization must be rescaled. The band
+  flux is a much less degenerate coordinate than the XSPEC norm — its posterior correlation
+  with $T_{\rm in}$ drops from $\approx -1$ to $\approx -0.4$ in a typical XMM band, for
+  roughly three times the effective samples per second — which is why the convention
+  changed. The XSPEC value is still recorded per draw as the derived site `norm_xspec`.
 - Branch names (`flux_func(return_branches=True)`, PPC legend labels) are now
   **deterministic**. They were built with `list(set(...))` over uuid4 strings under
   salted hashing, so the emitted key strings varied between processes.
@@ -495,12 +496,13 @@ model.
 
 - Contiguous energy bins share their bounds during evaluation: continuum quadratures and
   the bin averages of multiplicative factors (`Tbabs` and co.) evaluate each distinct
-  energy once — N+1 points instead of 2N at `n_points=2` — and `MTable`/`ETable` read
+  energy once — $N+1$ points instead of $2N$ at `n_points=2` — and `MTable`/`ETable` read
   their running integrals once per bound. On the NGC 7793 example (3 observations,
-  float32) the likelihood of absorbed models gets ×1.3–1.5 faster, value and gradient
-  alike, for a single call, and ×1.0–1.8 with 4 chains running in parallel. Results are
-  unchanged up to rounding. Grids with gaps, unsorted bins or traced bounds keep the
-  former per-bin evaluation; a fitted `ConstantShift` keeps the shared bounds.
+  float32) the likelihood of absorbed models gets 1.3 to 1.5 times faster, value and
+  gradient alike, for a single call, and 1.0 to 1.8 times with 4 chains running in
+  parallel. Results are unchanged up to rounding. Grids with gaps, unsorted bins or traced
+  bounds keep the former per-bin evaluation; a fitted `ConstantShift` keeps the shared
+  bounds.
 - `n_points < 2` now raises, and so does an additive component that defines none of
   `continuum`, `integrated_continuum` or `cumulative_continuum` (its flux was silently
   zero).

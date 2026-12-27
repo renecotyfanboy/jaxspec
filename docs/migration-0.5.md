@@ -162,8 +162,8 @@ observations is a single parameter.
 7. **Models that give other numbers than 0.4.** Every additive and multiplicative
    component takes a `redshift` argument, which follows the convention of XSPEC:
    `Zgauss`, `zTbabs` and `Zedge` become `Gauss(redshift=z)`, `Tbabs(redshift=z)` and
-   `Edge(redshift=z)`. A redshifted line contains `norm / (1 + z)` photons, instead of
-   `norm / (1 + z)**2` in 0.4. The
+   `Edge(redshift=z)`. A redshifted line contains $\text{norm}/(1+z)$ photons, instead of
+   $\text{norm}/(1+z)^2$ in 0.4. The
    [changelog](https://github.com/renecotyfanboy/jaxspec/blob/main/CHANGELOG.md) lists
    the other models whose numbers changed.
 8. **Data.** jaxspec reads a `RATE` column and a NET spectrum. A spectrum that is not made

@@ -417,10 +417,10 @@ class SpectralModel:
         n_points: int = 5,
         n_grid: int = 1_000,
     ) -> jax.Array:
-        """Compute the flux of the model between ``e_min`` and ``e_max`` keV.
+        r"""Compute the flux of the model between ``e_min`` and ``e_max`` keV.
 
-        The flux is in photons per cm² and per second, or in keV per cm² and per second with
-        ``energy`` (see `integrate`).
+        The flux is in photons per $\text{cm}^2$ and per second, or in keV per $\text{cm}^2$ and
+        per second with ``energy`` (see `integrate`).
 
         Parameters:
             params: Values of some parameters, by their name in the model. A value can hold
