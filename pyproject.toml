@@ -8,10 +8,9 @@ readme = "README.md"
 license = "MIT"
 dependencies = [
     # numpyro keeps an upper bound: the fitters rely on `infer.util.log_density` /
-    # `log_likelihood` taking the model arguments, on `AutoGuide.sample_posterior`, and
-    # on the private `NestedSampler._results` for the evidence. Widen only after running
-    # the full suite, `tests/test_inference.py` included — the fast subset does not
-    # exercise every fitter.
+    # `log_likelihood` taking the model arguments and on `AutoGuide.sample_posterior`. Widen
+    # only after running the full suite, `tests/test_inference.py` included — the fast subset
+    # does not exercise every fitter.
     "numpyro>=0.21,<0.23",
     "jax>=0.5.0,<0.11",
     "numpy<2.6",
@@ -49,7 +48,8 @@ test = [
     # tests/test_docs.py runs the notebooks of the documentation
     "nbclient>=0.10",
     "ipykernel>=6.29",
-    "jaxns>=2.6.9",
+    # NSFitter; an early version, whose interface may change in 0.3
+    "blackro>=0.2,<0.3",
     "optax>=0.2.2",
 ]
 dev = [

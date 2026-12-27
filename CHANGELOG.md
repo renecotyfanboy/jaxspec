@@ -99,8 +99,16 @@ make in your code.
   `derived.src.photon_flux_0.5_2`.
 - With your own NumPyro model, every value given to `model.forward` must be a site named
   after its parameter.
-- `FitResult.converged` uses the criterion of each fitter: R̂ for MCMC, a flat loss for VI,
-  and the termination of jaxns for NS.
+- `NSFitter` uses the nested slice sampling of
+  [blackjax](https://github.com/blackjax-devs/blackjax), through
+  [blackro](https://github.com/juanitorduz/blackro), instead of jaxns. Install it with
+  `pip install blackro`. The `nss_kwargs` argument of `fit` replaces `termination_kwargs` and
+  `constructor_kwargs`, and `verbose` and `plot_diagnostics` are removed. In
+  `inference_data.attrs`, `num_iterations` replaces `H_mean`, `total_num_samples` and
+  `total_num_likelihood_evaluations`. The fit of the pn spectrum of NGC 7793 ULX-4 with five
+  free parameters takes 40 s instead of 150 s on a laptop.
+- `FitResult.converged` uses the criterion of each fitter: R̂ for MCMC and a flat loss for VI.
+  A nested sampling run that stops before it converges raises an error.
 - `FitResult.plot_ppc`: `plot_components` and `plot_background` become `components` and
   `background`, and the style arguments are removed: set them on the returned figures. The y
   axis shows counts per second and per keV by default. The residuals are in σ of the

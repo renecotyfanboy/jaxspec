@@ -171,6 +171,9 @@ observations is a single parameter.
    `Observation.from_file(path, likelihood="gaussian")`. A file that departs from the OGIP
    standards but can still be read raises an
    [`OGIPWarning`][jaxspec.data.ogip.OGIPWarning], which says what was assumed.
+9. **Nested sampling.** [`NSFitter`][jaxspec.fit.NSFitter] uses `blackjax`, through `blackro`,
+   instead of `jaxns`. Install it with `pip install blackro`. The options of the sampler are
+   given with `nss_kwargs`, which replaces `termination_kwargs` and `constructor_kwargs`.
 
 ## Not yet in 0.5
 
